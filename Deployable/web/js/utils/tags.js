@@ -115,11 +115,11 @@ export function naturalCompare(a, b) {
 }
 
 export function parseChapterName(name) {
-    // Strip a leading "Chapter " (or similar) prefix so the numeric match works
-    // on names like "Chapter 37.5" — the previous version failed on these
-    // because Number("Chapter 37") is NaN, which made the function fall back
-    // to treating the whole "Chapter 37.5" string as a single chapter.
-    const stripped = String(name).replace(/^\s*chapter\s+/i, '').trim();
+    // Strip common leading prefixes ("Chapter ", "Ch", "Chap", "Episode ",
+    // "Ep ") so the numeric match works on names like "Chapter 37.5",
+    // "Ch 37", and "Ep 12" — the previous version only handled the full
+    // "Chapter " word, which made "Ch 37" fall back to a non-numeric label.
+    const stripped = String(name).replace(/^\s*(?:chapter|chap|ch|episode|ep)\s+/i, '').trim();
     const dotIndex = stripped.indexOf('.');
     if (dotIndex === -1) {
         const num = Number(stripped);

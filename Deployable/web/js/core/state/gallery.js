@@ -51,9 +51,44 @@ export const galleryState = {
     searchQuery: '',
     currentArtist: null,
     favoritesOnly: false,
+    /** H-Manga overview mode: 'artists' (default grid) or 'books' (every
+     *  book flattened, most recent first). User-selectable, persisted. */
+    hmangaView: 'artists',
     favoriteIds: new Set(),
+    /**
+     * Server-paginated mode (server mode + images section only).
+     * When serverPaginated is true, `files` holds only the LOADED pages, the
+     * server has already applied tag/search/favorites filtering and sorting
+     * (serverFiltered / serverFilteredFavorites describe which filters live on
+     * the server), and `serverTotal` is the full filtered count. The gallery
+     * asks for the next page when the loaded pages are exhausted.
+     */
+    serverPaginated: false,
+    serverFiltered: false,
+    serverFilteredFavorites: false,
+    serverTotal: 0,
     /** Map from chapter name to parent artist, used during H-Manga favorites-only flat view */
     _chapterArtistMap: new Map(),
+    /** Phase 4: in-memory read-state cache. Key "section|series" → Map of
+     *  chapterIndex → record. Populated with one getAll per series open; read
+     *  badges render synchronously from it, refreshed on 'idb:changed'. */
+    _readStateCache: new Map(),
+
+    // populateReadStateCache loads one series's (or book's) read records into
+    // the cache under key "section|name". Badge renderers read _readStateCache
+    // directly (see Gallery.addBookReadBadge / addContinueBadge).
+    async populateReadStateCache(seriesName) {
+        const key = `${this.section}|${seriesName}`;
+        const records = await progressStore.getBySeries(seriesName, this.section);
+        this._readStateCache.set(key, new Map(records.map(r => [r.chapterIndex, r])));
+    },
+
+    // invalidateReadState drops a series's cached records (on idb:changed or
+    // section switches) so the next populate rebuilds from IndexedDB.
+    invalidateReadState(seriesName) {
+        if (seriesName) this._readStateCache.delete(`${this.section}|${seriesName}`);
+        else this._readStateCache.clear();
+    },
 
     setSection(section) {
         this.section = section;
@@ -143,6 +178,28 @@ export const galleryState = {
         this.updateDisplay();
     },
 
+    /** Append the next server page to the loaded files (pages arrive in
+     *  server sort order, so concat preserves display order). No
+     *  updateDisplay - callers update the view explicitly. */
+    appendFiles(files) {
+        this.files = this.files.concat(files);
+        this.filesSection = this.section;
+    },
+
+    /** True while the server holds more files for the current view beyond
+     *  the pages already loaded. */
+    hasMoreServer() {
+        return this.serverPaginated && this.files.length < this.serverTotal;
+    },
+
+    /** Drop back to the legacy full-list mode. */
+    resetServerPaging() {
+        this.serverPaginated = false;
+        this.serverFiltered = false;
+        this.serverFilteredFavorites = false;
+        this.serverTotal = 0;
+    },
+
     setActiveTag(tag) {
         this.activeTag = tag;
         this.page = 0;
@@ -179,6 +236,18 @@ export const galleryState = {
         this.favoriteIds = await favoritesStore.getIdentifiers(section);
     },
 
+    /** H-Manga overview view mode ('artists' | 'books'), user-persisted. */
+    loadHmangaView() {
+        this.hmangaView = localStorage.getItem('hmangaView') === 'books' ? 'books' : 'artists';
+    },
+
+    setHmangaView(view) {
+        this.hmangaView = view === 'books' ? 'books' : 'artists';
+        localStorage.setItem('hmangaView', this.hmangaView);
+        this.page = 0;
+        this.updateDisplay();
+    },
+
     /**
      * True when the item has a favorite identifier AND that identifier is in
      * the loaded favorite set. Artist cards resolve via the "artist:"
@@ -210,22 +279,58 @@ export const galleryState = {
     },
 
     updateDisplay() {
+        // Clear the previous artist mapping FIRST — the h-manga books view
+        // and the favorites flat view both (re)populate it below. Clearing
+        // after those branches wiped the mapping, so book cards rendered as
+        // artist cards (the renderItems type check consults the map).
+        this._chapterArtistMap.clear();
         if (this.section === SECTIONS.IMAGES) {
-            this.displayedItems = this.filterAndSortFiles(this.files);
+            if (this.serverPaginated && this.serverFiltered) {
+                // The server already applied tag/search filtering and the
+                // final sort to the FULL result set; the loaded `files`
+                // pages are already in display order. Filtering them again
+                // client-side would be wrong (each page is a slice of the
+                // whole, not the whole) - only favorites may still need a
+                // local pass when they weren't pushed to the server.
+                this.displayedItems = this.files;
+            } else {
+                this.displayedItems = this.filterAndSortFiles(this.files);
+            }
         } else if (this.section === SECTIONS.H_MANGA && this.currentArtist) {
             this.displayedItems = this.currentArtist.chapters;
         } else if (this.section === SECTIONS.H_MANGA) {
-            // H-Manga artist grid: favorite artists first, then alphabetical.
-            // naturalCompare on names gives the alphabetical order within
-            // each group; the favorite flag is the only primary key, so
-            // toggling a favorite reorders immediately on the next
-            // updateDisplay().
-            this.displayedItems = [...this.folders].sort((a, b) => {
-                const aFav = this.isItemFavorite(a) ? 1 : 0;
-                const bFav = this.isItemFavorite(b) ? 1 : 0;
-                if (aFav !== bFav) return bFav - aFav;
-                return naturalCompare(a.name, b.name);
-            });
+            if (this.hmangaView === 'books') {
+                // Recent Books view: every book flattened from every artist,
+                // most recent first (the book's own newest image mtime when
+                // present, else the artist's). The artist map is what lets a
+                // book card open the reader without entering the artist view.
+                const books = [];
+                for (const artist of this.folders) {
+                    for (const chapter of artist.chapters || []) {
+                        this._chapterArtistMap.set(chapter, artist);
+                        books.push(chapter);
+                    }
+                }
+                const bookTime = c => Math.max(c.maxMtime || 0, ...(c.images || []).map(i => i.mtime || 0));
+                books.sort((a, b) => {
+                    const aArtist = this._chapterArtistMap.get(a);
+                    const bArtist = this._chapterArtistMap.get(b);
+                    return ((bookTime(b) || bArtist?.updated_at || 0) - (bookTime(a) || aArtist?.updated_at || 0));
+                });
+                this.displayedItems = books;
+            } else {
+                // H-Manga artist grid: favorite artists first, then
+                // alphabetical. naturalCompare on names gives the
+                // alphabetical order within each group; the favorite flag is
+                // the only primary key, so toggling a favorite reorders
+                // immediately on the next updateDisplay().
+                this.displayedItems = [...this.folders].sort((a, b) => {
+                    const aFav = this.isItemFavorite(a) ? 1 : 0;
+                    const bFav = this.isItemFavorite(b) ? 1 : 0;
+                    if (aFav !== bFav) return bFav - aFav;
+                    return naturalCompare(a.name, b.name);
+                });
+            }
         } else {
             // Manga series grid: most recently updated first (newest book/
             // chapter activity at the top). Secondary key: newest-first is
@@ -234,9 +339,6 @@ export const galleryState = {
                 (b.updated_at || 0) - (a.updated_at || 0)
             );
         }
-
-        // Clear previous artist mapping from favorites-only flat view
-        this._chapterArtistMap.clear();
 
         if (this.favoritesOnly) {
             if (this.section === SECTIONS.H_MANGA && !this.currentArtist) {
@@ -279,9 +381,21 @@ export const galleryState = {
         // Free-text search: always applied against the freshly derived list,
         // never by filtering displayedItems in place.
         if (this.searchQuery) {
+            // Paheal-style tokenized search: every term must match the item's
+            // name OR one of its tags (AND across terms). A leading '-'
+            // negates the term.
             const terms = this.searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
+            const matchesTerm = (item, term) => {
+                let negate = false;
+                if (term.startsWith('-')) { negate = true; term = term.slice(1); }
+                if (!term) return true;
+                const inName = item.name.toLowerCase().includes(term);
+                const inTags = item.tags?.some(t => t.toLowerCase().includes(term)) ?? false;
+                const hit = inName || inTags;
+                return negate ? !hit : hit;
+            };
             this.displayedItems = this.displayedItems.filter(item =>
-                terms.every(term => item.name.toLowerCase().includes(term))
+                terms.every(term => matchesTerm(item, term))
             );
         }
     },

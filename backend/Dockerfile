@@ -35,6 +35,12 @@ RUN mkdir -p /app/data/.thumbnails /app/data/index \
 
 USER appuser
 
+# Default users.json location to the writable data volume — /app itself is
+# root-owned and read-only for appuser, so an auth-enabled container without
+# this fails closed at boot (open /app/users.json.tmp: permission denied).
+# Compose may override; any bare `docker run` is safe by default.
+ENV MV_USERS_DIR=/app/data
+
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \

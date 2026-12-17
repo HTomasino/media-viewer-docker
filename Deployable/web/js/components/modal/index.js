@@ -5,6 +5,7 @@ import { galleryState } from '../../core/state/gallery.js';
 import { historyRouter } from '../../core/history-router.js';
 import { SECTIONS } from '../../core/config.js';
 import { escapeHtml } from '../../utils/html.js';
+import { showNotification } from '../../utils/notifications.js';
 import { db } from '../../db/index.js';
 
 /**
@@ -365,7 +366,7 @@ export class MediaModal {
             const el = document.createElement('span');
             el.className = 'tag';
             el.style.cssText = `
-                background-color: rgba(99, 102, 241, 0.1);
+                background-color: rgba(211, 47, 47, 0.1);
                 color: var(--primary);
                 display: inline-flex;
                 align-items: center;
@@ -410,6 +411,7 @@ export class MediaModal {
 
         document.getElementById('tag-assignment').style.display = 'block';
         document.getElementById('global-tags-section').style.display = 'none';
+        this._wireTagAutocomplete(file);
     }
 
     async saveFileTags(file) {
@@ -419,9 +421,91 @@ export class MediaModal {
                 name: file.name,
                 tags: file.tags,
             });
+            // Server mode: persist to the backend index as well (Phase 2).
+            if (configState.isServerMode()) {
+                try {
+                    // Encode each path segment separately so '/' stays a
+                    // separator (the backend route is /api/tags/*path) while
+                    // '#', '?', '%' etc. are safely percent-encoded.
+                    const encodedPath = file.path.split('/').map(encodeURIComponent).join('/');
+                    const resp = await fetch(`/api/tags/${encodedPath}`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ tags: file.tags }),
+                    });
+                    // M2: anonymous users can reach the tag editor on the
+                    // public manga section, but tag mutation is admin-only —
+                    // say so instead of silently dropping the save.
+                    if (resp.status === 401 || resp.status === 403) {
+                        showNotification('Sign in with an admin account to save tags to the server', 'warning');
+                    } else if (!resp.ok) {
+                        showNotification('Server tag save failed', 'warning');
+                    }
+                } catch (e) {
+                    console.warn('Server tag save failed:', e);
+                    showNotification('Server tag save failed (network error)', 'warning');
+                }
+            }
         } catch (e) {
             console.warn('Failed to save file tags:', e);
         }
+    }
+
+    // _wireTagAutocomplete turns the "Add New Tags" input into a paheal-style
+    // autocomplete: suggestions from /api/tags/suggest are added as chips on
+    // click (immediate POST), existing tags render as removable chips.
+    // Listeners are wired ONCE and read this._tagEditorFile at event time so
+    // navigating to another image in the modal never writes tags into a
+    // stale file (the same stale-closure class showTagAssignment guards
+    // against for the chips themselves).
+    _wireTagAutocomplete(file) {
+        this._tagEditorFile = file;
+        const input = document.getElementById('new-tags-input');
+        if (!input || input._suggestWired) return;
+        input._suggestWired = true;
+
+        const dropdown = document.createElement('div');
+        dropdown.className = 'tag-suggest-dropdown';
+        input.parentElement.style.position = 'relative';
+        input.parentElement.appendChild(dropdown);
+
+        const hide = () => { dropdown.style.display = 'none'; };
+
+        input.addEventListener('input', async () => {
+            const q = input.value.trim().toLowerCase();
+            if (!q || !configState.isServerMode()) { hide(); return; }
+            try {
+                const resp = await fetch(`/api/tags/suggest?q=${encodeURIComponent(q)}&limit=8`);
+                if (!resp.ok) { hide(); return; }
+                const body = await resp.json();
+                const current = this._tagEditorFile;
+                if (!current) { hide(); return; }
+                const tags = (body.suggestions || []).filter(s => !current.tags.includes(s.tag));
+                if (!tags.length) { hide(); return; }
+                dropdown.innerHTML = '';
+                tags.forEach(s => {
+                    const btn = document.createElement('button');
+                    btn.type = 'button';
+                    btn.className = 'tag-suggest-item';
+                    btn.textContent = `${s.tag} (${s.count})`;
+                    btn.addEventListener('mousedown', (e) => {
+                        e.preventDefault();
+                        input.value = '';
+                        hide();
+                        // Paheal-style: clicking a suggestion adds the tag to
+                        // the file CURRENTLY being edited (not a stale one).
+                        const target = this._tagEditorFile;
+                        if (target && !target.tags.includes(s.tag)) {
+                            target.tags = [...target.tags, s.tag];
+                            this.saveFileTags(target).then(() => this.showTagAssignment(target));
+                        }
+                    });
+                    dropdown.appendChild(btn);
+                });
+                dropdown.style.display = 'block';
+            } catch { hide(); }
+        });
+        input.addEventListener('blur', () => setTimeout(hide, 150));
     }
 
     next() {

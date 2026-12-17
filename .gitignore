@@ -9,7 +9,7 @@ gotify-data/
 *.exe
 server
 
-# Local configuration (holds notifier tokens — never commit)
+# Local configuration (holds notifier tokens ??? never commit)
 docker/config.docker.json
 backend/config.json
 Deployable/config.json
@@ -17,3 +17,16 @@ Deployable/config.json
 # OS / editor
 Thumbs.db
 .DS_Store
+# Runtime state / secrets - never commit (mirrors R34-Ripoff docker-proxmox rules)
+index/
+gotify-data/
+data/
+*.log
+*.log.*
+*.exe
+server
+backend/*.exe~
+docker/config.docker.json
+backend/config.json
+Deployable/config.json
+.tray_notice_shown

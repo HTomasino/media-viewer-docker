@@ -20,6 +20,10 @@ services:
       com.centurylinklabs.watchtower.enable: "true"
     ports:
       - "3000:3000"
+      # Optional: expose the LAN-only admin user API (auth.enabled=true only;
+      # requests from public IPs are still rejected by source-IP checks).
+      # Uncomment to manage users from other machines on your network:
+      # - "3001:3001"
     volumes:
       # Server reads AND writes this file (saveConfig on notifier toggles)
       - ./config.docker.json:/app/config.json
@@ -35,6 +39,11 @@ services:
     environment:
       # TZ + tzdata in the image -> correct mtime display in the UI
       - TZ=America/New_York
+      # users.json lives on the data volume (survives watchtower updates).
+      # Without this the store lands next to config.json on the container
+      # layer — unwritable and wiped on every update, and auth-enabled
+      # deployments fail closed at boot.
+      - MV_USERS_DIR=/app/data
       # Directory overrides if you don't want to edit the config file:
       # - MV_IMAGES_DIR=/media/images
       # - MV_MANGA_DIR=/media/manga

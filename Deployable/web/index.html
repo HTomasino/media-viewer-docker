@@ -178,6 +178,15 @@
                 </div>
             </div>
 
+            <!-- H-Manga view mode (artists grid vs recent books) -->
+            <div class="sidebar-section compact-mobile" id="hmanga-view-section" style="display:none;">
+                <h3>H-Manga View</h3>
+                <div class="hmanga-view-toggle">
+                    <button id="hmanga-view-artists" class="hmanga-view-btn active">Artists</button>
+                    <button id="hmanga-view-books" class="hmanga-view-btn">Recent Books</button>
+                </div>
+            </div>
+
             <!-- Favorites Section -->
             <div class="sidebar-section compact-mobile" id="favorites-section" style="display:none;">
                 <h3>Favorites</h3>
@@ -209,6 +218,16 @@
 
         <!-- Drawer backdrop (mobile): taps close the slide-in sidebar -->
         <button class="sidebar-backdrop" id="sidebar-backdrop" aria-label="Close sidebar" tabindex="-1"></button>
+
+        <!-- Mobile bottom navigation (Phase 3; shown <768px via body.nav-bottom) -->
+        <nav class="bottom-nav" id="bottom-nav" aria-label="Sections">
+            <div class="bottom-nav-inner">
+                <button data-section="images">Images</button>
+                <button data-section="manga">Manga</button>
+                <button data-section="h-manga">H-Manga</button>
+                <button id="bottom-nav-menu" aria-label="Open menu">☰<span>Menu</span></button>
+            </div>
+        </nav>
 
         <!-- Main Content -->
         <main class="main-content">
@@ -304,6 +323,18 @@
                     <button class="icon-btn" id="theme-toggle" title="Toggle Theme">
                         <svg viewBox="0 0 24 24" class="moon-icon"><path fill="currentColor" d="M17.75,4.09L15.22,6.03L16.13,9.09L13.5,7.28L10.87,9.09L11.78,6.03L9.25,4.09L12.44,4L13.5,1L14.56,4L17.75,4.09M21.25,11L19.61,12.25L20.2,14.23L18.5,13.06L16.8,14.23L17.39,12.25L15.75,11L17.81,10.95L18.5,9L19.19,10.95L21.25,11M18.97,15.95C19.8,15.87 20.69,17.05 20.16,17.8C19.84,18.25 19.5,18.67 19.11,19.07C15.14,23.04 8.71,23.04 4.74,19.07C0.77,15.1 0.77,8.67 4.74,4.7C5.14,4.31 5.56,3.95 6.01,3.64C6.76,3.11 7.94,4 7.86,4.83C7.65,7.18 8.13,9.65 9.53,11.69C11.5,14.61 14.93,16.29 18.2,15.93C18.45,15.9 18.71,15.92 18.97,15.95Z" /></svg>
                     </button>
+                    <button class="icon-btn" id="signin-btn" style="display:none;" title="Sign in" onclick="location.href='/login.html'">
+                        <svg viewBox="0 0 24 24"><path fill="currentColor" d="M10,17V14H3V10H10V7L15,12L10,17M10,2H19A2,2 0 0,1 21,4V20A2,2 0 0,1 19,22H10A2,2 0 0,1 8,20V18H10V20H19V4H10V6H8V4A2,2 0 0,1 10,2Z" /></svg>
+                    </button>
+                    <div class="user-menu" id="user-menu" style="display:none;">
+                        <button class="icon-btn" id="user-menu-toggle" title="Account">
+                            <svg viewBox="0 0 24 24"><path fill="currentColor" d="M12,4A4,4 0 0,1 16,8A4,4 0 0,1 12,12A4,4 0 0,1 8,8A4,4 0 0,1 12,4M12,14C16.42,14 20,15.79 20,17V19H4V17C4,15.79 7.58,14 12,14Z" /></svg>
+                        </button>
+                        <div class="user-dropdown" id="user-dropdown" style="display:none;">
+                            <span class="user-name" id="user-menu-name"></span>
+                            <button class="btn-secondary" id="logout-btn">Sign out</button>
+                        </div>
+                    </div>
                 </div>
             </header>
 
@@ -317,7 +348,13 @@
             </div>
 
             <!-- Gallery View -->
-            <div id="gallery-container" class="gallery-grid"></div>
+            <div class="section-layout" id="section-layout">
+                <div id="gallery-container" class="gallery-grid"></div>
+                <aside class="favorites-rail" id="favorites-rail" style="display:none;">
+                    <h3 class="favorites-rail-title">★ Favorites</h3>
+                    <div class="favorites-rail-list" id="favorites-rail-list"></div>
+                </aside>
+            </div>
 
             <!-- Manga Reader -->
             <div id="manga-view-container" class="manga-reader" style="display:none;">
@@ -411,7 +448,7 @@
     </div>
 
     <!-- ES Module entry point — version query string forces browsers to refetch after updates -->
-    <script type="module" src="js/app.js?v=35"></script>
+    <script type="module" src="js/app.js?v=57"></script>
     <script>
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {

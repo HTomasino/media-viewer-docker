@@ -7,8 +7,17 @@ import { _routeToSection, _sectionToRoute } from './core/state/gallery.js';
 import { apiService, unifiedScanner } from './services/service-registry.js';
 import { cache } from './db/db-registry.js';
 import { favoritesStore } from './db/favorites.js';
-import { Gallery, MangaReader, MediaModal, SeriesSplash } from './components/components-registry.js';
+import { Gallery, MangaReader, MediaModal, SeriesSplash, GlobalSearch } from './components/components-registry.js';
 import { showNotification, withErrorBoundary, escapeHtml, debug } from './utils/utils-registry.js';
+
+// Server-paginated gallery (server mode + images): fetch only the visible
+// page instead of the entire file list on every section switch.
+const SERVER_PAGE_SIZE = 50;
+// Upper bound for favorites ids shipped to /api/gallery/files as query params.
+// Beyond this the client falls back to the legacy full-list + local filter so
+// URLs stay within browser/proxy length limits.
+const MAX_SERVER_FAVORITE_IDS = 200;
+const SEARCH_DEBOUNCE_MS = 300;
 
 // Resolve the section for a series stub from galleryState.folders.
 // Manga sections use chapter objects as folders; h-manga uses artist objects
@@ -53,15 +62,21 @@ class MediaViewerApp {
         this.currentFavoriteIdentifier = null;
         this.currentFavoriteSection = null;
         this.currentFavoriteName = null;
-        // Monotonic token for loadServerData — discards stale async responses
+        // Monotonic token for loadServerData - discards stale async responses
         // when the user switches sections faster than the fetches resolve.
         this._loadServerSeq = 0;
+        // Server-paginated gallery: in-flight next-page promise (dedups the
+        // scroll sentinel + modal prefetch) and the search re-fetch debounce.
+        this._serverPagePromise = null;
+        this._searchDebounceTimer = null;
     }
 
     async init() {
         console.log('[APP] Initializing...');
         
         await configState.init();
+        galleryState.loadHmangaView();
+        this._initUserMenu();
         
         this.gallery = new Gallery(document.getElementById('gallery-container'));
         this.reader = new MangaReader(document.getElementById('manga-view-container'));
@@ -76,6 +91,41 @@ class MediaViewerApp {
         this.updateFavoritesVisibility();
 
         console.log('[APP] Initialization complete');
+    }
+
+    // _initUserMenu shows the account menu when auth is enabled and a user
+    // is signed in. Anonymous users are NOT redirected here — the manga
+    // section is public and must stay browsable without an account
+    // (loadInitialData lands them on manga); apiService's 401 handler is
+    // the only thing that sends them to login when they hit a gated route.
+    _initUserMenu() {
+        const menu = document.getElementById('user-menu');
+        if (!menu) return;
+        const cfg = apiService.serverConfig;
+        if (!cfg?.authEnabled) return;
+        fetch('/api/auth/me').then(r => r.ok ? r.json() : null).then(me => {
+            if (!me) {
+                // Anonymous: show a sign-in entry point instead of the menu.
+                const signIn = document.getElementById('signin-btn');
+                if (signIn) signIn.style.display = 'block';
+                return;
+            }
+            // The CSS hides .user-menu by default (display:none); an empty
+            // inline value would just fall back to the stylesheet, so set an
+            // explicit display instead.
+            menu.style.display = 'block';
+            document.getElementById('user-menu-name').textContent = me.username;
+            const dropdown = document.getElementById('user-dropdown');
+            document.getElementById('user-menu-toggle').addEventListener('click', (e) => {
+                e.stopPropagation();
+                dropdown.style.display = dropdown.style.display === 'none' ? 'block' : 'none';
+            });
+            document.addEventListener('click', () => { dropdown.style.display = 'none'; });
+            document.getElementById('logout-btn').addEventListener('click', async () => {
+                await fetch('/api/auth/logout', { method: 'POST' });
+                location.href = '/login.html';
+            });
+        }).catch(() => {});
     }
 
     _registerRoutes() {
@@ -114,12 +164,27 @@ class MediaViewerApp {
             exit: () => this.splash.close(),
         });
         historyRouter.register('modal:open', {
-            enter: (payload) => {
+            enter: async (payload) => {
                 if (!payload?.file) return;
                 if (this.modal.isOpen && this.modal.currentFile?.path === payload.file.path) return;
+                const idx = galleryState.displayedItems.findIndex(f => f.path === payload.file.path);
+                // Server pagination: opening the last loaded items means the
+                // modal's next/prev chain runs off the end of what the client
+                // has. Pull one more page first so next-page works.
+                if (idx >= 0 && galleryState.serverPaginated && galleryState.hasMoreServer() &&
+                    idx >= galleryState.displayedItems.length - 3) {
+                    await this._loadNextServerPage();
+                }
                 const inGallery = galleryState.displayedItems.find(f => f.path === payload.file.path);
-                if (!inGallery) return;
-                this.modal.open(inGallery, galleryState.displayedItems);
+                // Fallback: open the bare payload file when it isn't in the
+                // current displayed set (search hits from another section or
+                // a filtered view). The modal only needs the file object;
+                // neighbor navigation just runs without siblings.
+                if (inGallery) {
+                    this.modal.open(inGallery, galleryState.displayedItems);
+                } else if (payload.file.path) {
+                    this.modal.open(payload.file, []);
+                }
             },
             exit: () => this.modal.close(),
         });
@@ -129,8 +194,10 @@ class MediaViewerApp {
                 if (this.reader.isOpen && readerState.series?.name === payload.series.name && readerState.chapterIndex === payload.chapterIndex) return;
                 // Edge case #13: close any previously-open reader first so
                 // sidebar/top-header/breadcrumbs/favorite tracking fully
-                // reset before the new reader takes over.
-                if (this.reader.isOpen) this.reader.close();
+                // reset before the new reader takes over. Awaited so the two
+                // chapters' progress writes can't interleave (close() now
+                // awaits the final IndexedDB write).
+                if (this.reader.isOpen) await this.reader.close();
                 let series = _resolveSeriesFolder(payload.series);
                 // Deep-link fallback: the stub doesn't carry chapters. Try
                 // fetching series info from the server (which returns the
@@ -166,14 +233,29 @@ class MediaViewerApp {
     }
 
     /**
-     * Apply section-level UI resets (nav button, favorites toggle, favorites
-     * off, page reset). Used by both _navShowSection and the section-change
-     * handler to keep behavior in one place.
+     * Apply section-level UI resets (nav button + bottom-nav highlight,
+     * state resets, read-cache drop). Used by _navShowSection, the
+     * section-change handler, and _navShowArtist's section switch.
      */
     _applySectionUI(section) {
         document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
         const navBtn = document.querySelector(`.nav-btn[data-section="${section}"]`);
         if (navBtn) navBtn.classList.add('active');
+
+        // Mobile drawer: selecting a section closes the drawer (standard
+        // drawer behavior — the selection happened from inside it).
+        if (window.matchMedia('(max-width: 768px)').matches) {
+            configState.setSidebarCollapsed(true);
+        }
+
+        // Mirror the highlight on the mobile bottom nav (Phase 3), including
+        // the ARIA state so screen readers announce the current section.
+        document.querySelectorAll('#bottom-nav button[data-section]').forEach(b => {
+            const active = b.dataset.section === section;
+            b.classList.toggle('active', active);
+            if (active) b.setAttribute('aria-current', 'page');
+            else b.removeAttribute('aria-current');
+        });
 
         galleryState.section = section;
         galleryState.currentArtist = null;
@@ -181,6 +263,10 @@ class MediaViewerApp {
         galleryState.activeTag = null;
         galleryState._chapterArtistMap.clear();
         galleryState.favoritesOnly = false;
+        // Drop the previous section's read-state entries (M6): keys are
+        // section-scoped, so keeping them only leaks memory and risks
+        // serving pre-reindex state after a section round-trip.
+        galleryState.invalidateReadState();
         // Refresh displayedItems so it reflects the new section. Without
         // this, displayedItems still references the previous section's
         // items (e.g. manga folders, or h-manga chapters inside an artist)
@@ -324,6 +410,26 @@ class MediaViewerApp {
             btn.addEventListener('click', (e) => this.handleSectionChange(e));
         });
 
+        // Phase 3: mobile bottom nav (visible <768px). Track the media
+        // query so rotating a tablet / resizing a window keeps the nav in
+        // sync instead of evaluating the breakpoint once at load.
+        const navBottomQuery = window.matchMedia('(max-width: 767px)');
+        document.body.classList.toggle('nav-bottom', navBottomQuery.matches);
+        navBottomQuery.addEventListener?.('change', (e) => {
+            document.body.classList.toggle('nav-bottom', e.matches);
+        });
+        // The bottom-nav Menu button opens the sidebar drawer — on mobile
+        // the in-sidebar toggle is off-canvas with the drawer, so this is
+        // the only way in.
+        document.getElementById('bottom-nav-menu')?.addEventListener('click', () => {
+            configState.setSidebarCollapsed(false);
+        });
+        document.querySelectorAll('#bottom-nav button[data-section]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                this.handleSectionChange({ currentTarget: btn });
+            });
+        });
+
         // Reindex buttons (server-mode only)
         document.querySelectorAll('.reindex-btn[data-section]').forEach(btn => {
             btn.addEventListener('click', () => this.handleReindex(btn.dataset.section));
@@ -345,7 +451,21 @@ class MediaViewerApp {
         // Search
         const searchBar = document.getElementById('search-bar');
         if (searchBar) {
-            searchBar.addEventListener('input', (e) => this.handleSearch(e.target.value));
+            if (configState.isServerMode()) {
+                // Server mode: the GlobalSearch dropdown does live search.
+                // Local grid filtering runs on Enter only — running both
+                // per keystroke re-rendered the whole chunker grid while
+                // also querying the server (M1).
+                this.globalSearch = new GlobalSearch(searchBar);
+                searchBar.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        this.handleSearch(e.target.value);
+                        this.globalSearch?._hide();
+                    }
+                });
+            } else {
+                searchBar.addEventListener('input', (e) => this.handleSearch(e.target.value));
+            }
         }
 
         // Theme toggle
@@ -516,6 +636,18 @@ class MediaViewerApp {
         if (sidebarOpen) sidebarOpen.addEventListener('click', () => configState.toggleSidebar());
         if (sidebarBackdrop) sidebarBackdrop.addEventListener('click', () => configState.setSidebarCollapsed(true));
 
+        // H-Manga overview view mode (artists grid vs recent books)
+        document.getElementById('hmanga-view-artists')?.addEventListener('click', () => {
+            galleryState.setHmangaView('artists');
+            this.gallery.render();
+            this.updateFavoritesVisibility();
+        });
+        document.getElementById('hmanga-view-books')?.addEventListener('click', () => {
+            galleryState.setHmangaView('books');
+            this.gallery.render();
+            this.updateFavoritesVisibility();
+        });
+
         // Modal close
         const closeModal = document.getElementById('close-modal');
         const mediaModal = document.getElementById('media-modal');
@@ -627,6 +759,10 @@ class MediaViewerApp {
         window.addEventListener('modal:closed', () => this.onModalClosed());
         window.addEventListener('reader:opened', (e) => this.onReaderOpened(e.detail));
         window.addEventListener('reader:closed', () => this.onReaderClosed());
+
+        // Gallery ran out of loaded items while scrolling - fetch the next
+        // server page (server-paginated mode only; no-op otherwise).
+        window.addEventListener('gallery:serverPageNeeded', () => this._loadNextServerPage());
     }
 
     backToArtists() {
@@ -684,6 +820,13 @@ class MediaViewerApp {
         if (favSection) {
             favSection.style.display = (section === SECTIONS.IMAGES || section === SECTIONS.H_MANGA) ? 'block' : 'none';
         }
+        // H-Manga overview view-mode toggle: artists grid vs recent books.
+        const viewSection = document.getElementById('hmanga-view-section');
+        if (viewSection) {
+            viewSection.style.display = (section === SECTIONS.H_MANGA && !galleryState.currentArtist) ? 'block' : 'none';
+            document.getElementById('hmanga-view-artists')?.classList.toggle('active', galleryState.hmangaView === 'artists');
+            document.getElementById('hmanga-view-books')?.classList.toggle('active', galleryState.hmangaView === 'books');
+        }
     }
 
     shuffleDisplayedItems() {
@@ -693,6 +836,45 @@ class MediaViewerApp {
             [arr[i], arr[j]] = [arr[j], arr[i]];
         }
         this.gallery.render();
+    }
+
+    /**
+     * Random across the full filtered set in server-paginated mode: fetch one
+     * page at a random offset, swap it in as the loaded window (so the modal's
+     * prev/next chain has neighbours), then open a random item from it.
+     */
+    async _openRandomServerPage() {
+        try {
+            const total = (galleryState.serverTotal > SERVER_PAGE_SIZE) ? galleryState.serverTotal : galleryState.files.length;
+            const offset = total > SERVER_PAGE_SIZE ? Math.floor(Math.random() * (total - SERVER_PAGE_SIZE)) : 0;
+            let favIds = null;
+            if (galleryState.favoritesOnly && galleryState.favoriteIds.size <= MAX_SERVER_FAVORITE_IDS) {
+                favIds = Array.from(galleryState.favoriteIds);
+            }
+            const data = await apiService.getGalleryFiles({
+                section: 'images',
+                limit: SERVER_PAGE_SIZE,
+                offset,
+                tag: galleryState.activeTag || null,
+                q: galleryState.searchQuery || null,
+                sort: galleryState.activeTag ? 'number_asc' : 'mtime_desc',
+                favorites: favIds,
+            });
+            if (!data.files.length) {
+                showNotification('No items to randomize', 'warning');
+                return;
+            }
+            galleryState.serverTotal = (typeof data.total === 'number') ? data.total : galleryState.serverTotal;
+            galleryState.setFiles(data.files);
+            this.shuffleDisplayedItems();
+            const items = galleryState.displayedItems;
+            window.dispatchEvent(new CustomEvent('gallery:openMedia', {
+                detail: items[Math.floor(Math.random() * items.length)]
+            }));
+        } catch (e) {
+            console.warn('[APP] Random server page fetch failed:', e);
+            showNotification('Could not open a random item', 'error');
+        }
     }
 
     openRandom() {
@@ -705,6 +887,13 @@ class MediaViewerApp {
         const idx = Math.floor(Math.random() * items.length);
 
         if (section === SECTIONS.IMAGES) {
+            if (galleryState.serverPaginated) {
+                // Paged mode: displayedItems only holds the loaded window, so
+                // a local shuffle would be biased to the first pages. Fetch a
+                // page at a random offset instead and open from that window.
+                this._openRandomServerPage();
+                return;
+            }
             this.shuffleDisplayedItems();
             window.dispatchEvent(new CustomEvent('gallery:openMedia', {
                 detail: items[idx]
@@ -849,6 +1038,22 @@ class MediaViewerApp {
             }
         }
 
+        // Auth: anonymous users land on the PUBLIC manga section (the app
+        // shell's default is images, which is gated). Signed-in users keep
+        // the normal default. Gated deep-links still redirect via
+        // apiService's 401 handler. Checked AFTER replay: replay re-enters
+        // the persisted top route and would clobber any earlier section
+        // mutation, so redirect through the real navigation flow here.
+        const cfg = apiService.serverConfig;
+        if (cfg?.authEnabled && !deep?.route?.startsWith('gallery:') &&
+            galleryState.section === SECTIONS.IMAGES) {
+            const me = await fetch('/api/auth/me').then(r => r.ok ? r.json() : null).catch(() => null);
+            if (!me) {
+                const mangaBtn = document.querySelector('.nav-btn[data-section="manga"]');
+                if (mangaBtn) await this.handleSectionChange({ currentTarget: mangaBtn });
+            }
+        }
+
         if (configState.isServerMode()) {
             await this.loadServerData();
         } else {
@@ -874,12 +1079,25 @@ class MediaViewerApp {
             if (!silent && statusText) statusText.textContent = 'Loading...';
 
             if (galleryState.section === SECTIONS.IMAGES) {
-                const files = await apiService.getFiles(galleryState.section);
+                // Favorites must be known BEFORE the paged fetch so a
+                // favorites-only view can push the favorite ids to the
+                // server and get exact pagination over the filtered set.
+                await galleryState.loadFavorites(galleryState.section);
                 if (seq !== this._loadServerSeq) return;
-                galleryState.setFiles(files);
+                const paged = await this._loadServerFilesPaged(seq);
+                if (seq !== this._loadServerSeq) return;
+                if (!paged) {
+                    // Paged endpoint unavailable (older server) or too many
+                    // favorites - legacy full-list fetch, client-side paging.
+                    const files = await apiService.getFiles(galleryState.section);
+                    if (seq !== this._loadServerSeq) return;
+                    galleryState.resetServerPaging();
+                    galleryState.setFiles(files);
+                }
             } else {
                 const folders = await apiService.getFolders(galleryState.section);
                 if (seq !== this._loadServerSeq) return;
+                galleryState.resetServerPaging();
                 galleryState.setFolders(folders);
                 // Re-bind the displayed artist against the fresh folder list.
                 // currentArtist may reference an object from the PREVIOUS
@@ -888,7 +1106,7 @@ class MediaViewerApp {
                 // serving stale chapters while `folders` itself is fresh.
                 // Match by name/path against the new array and re-point the
                 // reference before updateDisplay. Checked at RESOLUTION time
-                // (after the await), not at fetch start — the user can enter
+                // (after the await), not at fetch start - the user can enter
                 // an artist view while the background fetch is in flight.
                 const showingArtist = galleryState.section === SECTIONS.H_MANGA && galleryState.currentArtist;
                 if (showingArtist) {
@@ -901,7 +1119,9 @@ class MediaViewerApp {
                 }
             }
 
-            await galleryState.loadFavorites(galleryState.section);
+            if (galleryState.section !== SECTIONS.IMAGES) {
+                await galleryState.loadFavorites(galleryState.section);
+            }
             if (seq !== this._loadServerSeq) return;
             galleryState.updateDisplay();
             this.gallery.render();
@@ -921,8 +1141,129 @@ class MediaViewerApp {
             });
         } catch (e) {
             console.error('Failed to load server data:', e);
+            if (seq !== this._loadServerSeq) return;
             showNotification('Failed to load data from server', 'error');
+            // Mobile hardening: a failed section load used to leave whatever
+            // the container last held (often empty on a fresh boot), which
+            // users report as "the section fails to load". Render an explicit
+            // error state with a Retry button so the failure is visible and
+            // recoverable — weak mobile connections hit this regularly.
+            if (this.gallery) {
+                const container = this.gallery.container;
+                if (container) {
+                    container.innerHTML = `
+                        <div class="section-load-error">
+                            <p>Couldn't load this section.</p>
+                            <button type="button" class="btn-primary retry-load-btn">Retry</button>
+                        </div>`;
+                    container.querySelector('.retry-load-btn').addEventListener('click', () => {
+                        this.loadServerData();
+                    });
+                }
+            }
         }
+    }
+
+    /**
+     * Fetch ONE page of the images gallery from /api/gallery/files with the
+     * current filters (tag / search / favorites / sort) applied server-side.
+     * Returns true when the paged path handled the load (including the case
+     * where the request resolved but was superseded by a newer loadServerData
+     * pass), false when the caller should fall back to the legacy full-list
+     * endpoint - older server binary without the endpoint, or a favorites set
+     * too large to ship as query params.
+     */
+    async _loadServerFilesPaged(seq) {
+        if (!configState.isServerMode()) return false;
+        let favIds = null;
+        if (galleryState.favoritesOnly) {
+            if (galleryState.favoriteIds.size <= MAX_SERVER_FAVORITE_IDS) {
+                favIds = Array.from(galleryState.favoriteIds);
+            } else {
+                return false;
+            }
+        }
+        let data;
+        try {
+            data = await apiService.getGalleryFiles({
+                section: 'images',
+                limit: SERVER_PAGE_SIZE,
+                offset: 0,
+                tag: galleryState.activeTag || null,
+                q: galleryState.searchQuery || null,
+                sort: galleryState.activeTag ? 'number_asc' : 'mtime_desc',
+                favorites: favIds,
+            });
+        } catch (e) {
+            console.warn('[APP] paged gallery fetch failed, falling back to full list:', e.message);
+            return false;
+        }
+        if (seq !== this._loadServerSeq) return true; // superseded - caller discarded
+        galleryState.serverPaginated = true;
+        galleryState.serverFiltered = true;
+        galleryState.serverFilteredFavorites = galleryState.favoritesOnly;
+        galleryState.serverTotal = (typeof data.total === 'number') ? data.total : data.files.length;
+        galleryState.setFiles(data.files);
+        return true;
+    }
+
+    /**
+     * Load and append the next page of the server-paginated images gallery.
+     * Returns a promise so callers (modal prefetch at the tail of a page) can
+     * await it; concurrent callers share one in-flight fetch.
+     */
+    _loadNextServerPage() {
+        if (this._serverPagePromise) return this._serverPagePromise;
+        if (galleryState.section !== SECTIONS.IMAGES ||
+            !galleryState.serverPaginated ||
+            !galleryState.hasMoreServer()) {
+            return Promise.resolve(false);
+        }
+        const section = galleryState.section;
+        const tag = galleryState.activeTag;
+        const q = galleryState.searchQuery;
+        const favsOnly = galleryState.favoritesOnly;
+        const offset = galleryState.files.length;
+        const seq = this._loadServerSeq;
+        this._serverPagePromise = (async () => {
+            let favIds = null;
+            if (favsOnly) {
+                if (galleryState.favoriteIds.size > MAX_SERVER_FAVORITE_IDS) return false;
+                favIds = Array.from(galleryState.favoriteIds);
+            }
+            const data = await apiService.getGalleryFiles({
+                section: 'images',
+                limit: SERVER_PAGE_SIZE,
+                offset,
+                tag: tag || null,
+                q: q || null,
+                sort: galleryState.activeTag ? 'number_asc' : 'mtime_desc',
+                favorites: favIds,
+            });
+            // Drop the page if anything material changed while in flight.
+            if (seq !== this._loadServerSeq) return false;
+            if (section !== galleryState.section ||
+                (tag || null) !== (galleryState.activeTag || null) ||
+                (q || null) !== (galleryState.searchQuery || null) ||
+                favsOnly !== galleryState.favoritesOnly) {
+                return false;
+            }
+            galleryState.serverTotal = (typeof data.total === 'number') ? data.total : galleryState.serverTotal;
+            galleryState.appendFiles(data.files);
+            const before = galleryState.displayedItems.length;
+            galleryState.updateDisplay();
+            const added = galleryState.displayedItems.slice(before);
+            if (added.length && this.gallery && this.gallery.chunker) {
+                this.gallery.chunker.appendItems(added);
+                this.gallery.chunker.renderChunk();
+            }
+            return true;
+        })().catch((e) => {
+            console.warn('[APP] Server page fetch failed:', e);
+            return false;
+        });
+        this._serverPagePromise.finally(() => { this._serverPagePromise = null; });
+        return this._serverPagePromise;
     }
 
     async _loadCurrentSectionData() {
@@ -1095,7 +1436,10 @@ class MediaViewerApp {
             // all tags with counts sorted by frequency — more reliable than
             // computing from the potentially incomplete client-side file list
             try {
-                const stats = await apiService.getTagStats(galleryState.section);
+                // Truncate server-side: the panel renders a bounded lazy
+                // list anyway, and on a large library the full tag-count
+                // map is MBs of JSON per section switch.
+                const stats = await apiService.getTagStats(galleryState.section, undefined, 200);
                 popularTags = stats.map(s => [s.tag, s.count]);
             } catch (e) {
                 console.error('[APP] Failed to load tag stats from server:', e);
@@ -1247,6 +1591,20 @@ class MediaViewerApp {
         // could never restore items.
         galleryState.searchQuery = query.trim();
         galleryState.page = 0;
+        // Server-paginated mode: filtering happens server-side over the FULL
+        // set. Optimistically re-filter the loaded page locally (drop
+        // serverFiltered so the client view reacts instantly), then debounce
+        // one page-0 refetch so results beyond the loaded pages appear.
+        if (configState.isServerMode() && galleryState.section === SECTIONS.IMAGES && galleryState.serverPaginated) {
+            galleryState.serverFiltered = false;
+            galleryState.updateDisplay();
+            this.gallery.render();
+            clearTimeout(this._searchDebounceTimer);
+            this._searchDebounceTimer = setTimeout(() => {
+                this.loadServerData({ silent: true }).catch((e) => console.warn('[APP] Search refresh failed:', e));
+            }, SEARCH_DEBOUNCE_MS);
+            return;
+        }
         galleryState.updateDisplay();
         this.gallery.render();
     }

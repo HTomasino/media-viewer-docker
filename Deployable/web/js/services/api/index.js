@@ -69,6 +69,14 @@ export class ApiService {
         try {
             const resp = await fetch(url, { ...fetchOpts, signal: controller.signal });
             this._maybeRecordFileMtime(url, resp);
+            // Auth (Phase 1): a 401 from a data endpoint means the session
+            // expired or is missing. Redirect once, remembering where the
+            // user was so login.html can send them back (the modal-close
+            // mobile bug report: a background loadServerData 401 fired the
+            // redirect mid-close, dumping the user on a bare login page).
+            if (resp.status === 401 && !url.startsWith('/api/auth/') && !location.pathname.endsWith('login.html')) {
+                this._redirectToLogin();
+            }
             return resp;
         } catch (e) {
             // An AbortError means our timeout fired; surface it as a typed error
@@ -80,6 +88,21 @@ export class ApiService {
         } finally {
             clearTimeout(timer);
         }
+    }
+
+    // _redirectToLogin fires the login redirect exactly once per page load
+    // and remembers the current route so the user returns where they were
+    // (deep links, scroll position is lost either way, but the route is
+    // restored by the router on boot).
+    _redirectToLogin() {
+        if (this._loginRedirecting) return;
+        this._loginRedirecting = true;
+        try {
+            if (location.hash && location.hash !== '#/') {
+                sessionStorage.setItem('loginReturn', location.hash);
+            }
+        } catch { /* private mode — proceed without return path */ }
+        location.href = '/login.html';
     }
 
     // _maybeRecordFileMtime feeds _fileMtimes from X-File-Mtime responses so
@@ -147,7 +170,8 @@ export class ApiService {
         this._assertServerMode();
         const resp = await this.fetchWithTimeout(`/api/files?section=${section}`, { timeoutMs });
         if (!resp.ok) throw new Error(`Failed to load files: ${resp.status}`);
-        const files = await resp.json();
+        // Backend marshals a nil slice as `null` — normalize to [].
+        const files = (await resp.json()) || [];
         // Learn path -> mtime so media/thumbnail URLs can be versioned with
         // ?v=<mtime> (see fileVersionParam). The backend also stamps
         // X-File-Mtime on responses for paths that change between fetches.
@@ -161,7 +185,9 @@ export class ApiService {
         this._assertServerMode();
         const resp = await this.fetchWithTimeout(`/api/folders?section=${section}`, { timeoutMs });
         if (!resp.ok) throw new Error(`Failed to load folders: ${resp.status}`);
-        const folders = await resp.json();
+        // The backend marshals a nil slice as literal `null` for empty
+        // sections — normalize to [] so callers can iterate.
+        const folders = (await resp.json()) || [];
         // Chapters/images are nested; record leaf image mtimes for URL versioning.
         for (const folder of folders) {
             for (const chapter of folder?.chapters || []) {
@@ -196,6 +222,37 @@ export class ApiService {
         });
         if (!resp.ok) throw new Error(`Scan failed: ${resp.status}`);
         return resp.json();
+    }
+
+    /**
+     * Paginated, server-filtered file listing (server mode only).
+     * Returns { files, total, offset, limit } - one page of the CURRENTLY
+     * visible view (tag / search / favorites / sort applied server-side) so a
+     * section switch downloads ~KB instead of the entire library's metadata.
+     */
+    async getGalleryFiles({
+        section = 'images', limit = 50, offset = 0,
+        tag = null, q = null, sort = 'mtime_desc', favorites = null,
+    } = {}) {
+        this._assertServerMode();
+        const params = new URLSearchParams();
+        params.append('section', section);
+        params.append('limit', String(limit));
+        params.append('offset', String(offset));
+        params.append('sort', sort);
+        if (tag) params.append('tag', tag);
+        if (q) params.append('q', q);
+        if (favorites) {
+            for (const p of favorites) params.append('favorite', p);
+        }
+        const resp = await this.fetchWithTimeout(`/api/gallery/files?${params.toString()}`);
+        if (!resp.ok) throw new Error(`Failed to load gallery page: ${resp.status}`);
+        const data = await resp.json();
+        // Learn path -> mtime for URL versioning, same as getFiles.
+        for (const f of data.files || []) {
+            if (f?.path && f.mtime) this._fileMtimes.set(f.path, String(Math.floor(f.mtime)));
+        }
+        return data;
     }
 
     getMediaUrl(path, options = {}) {
@@ -269,10 +326,13 @@ export class ApiService {
         return `/api/thumbnail/${encodedPath}?section=${section}${v ? '&' + v : ''}`;
     }
 
-    // Tag management endpoints
-    async getTagStats(section = 'images', timeoutMs) {
+    // Tag stats endpoint (used by the sidebar's popular tags panel and the
+    // tag management page). `limit` truncates to the top N tags server-side
+    // so the gallery doesn't download every tag count on every load.
+    async getTagStats(section = 'images', timeoutMs, limit = 0) {
         this._assertServerMode();
-        const resp = await this.fetchWithTimeout(`/api/tags/stats?section=${section}`, { timeoutMs });
+        const limitQ = (limit > 0) ? `&limit=${limit}` : '';
+        const resp = await this.fetchWithTimeout(`/api/tags/stats?section=${section}${limitQ}`, { timeoutMs });
         if (!resp.ok) throw new Error(`Failed to get tag stats: ${resp.status}`);
         return resp.json();
     }
@@ -414,10 +474,13 @@ export class ApiService {
         return resp.json();
     }
 
+    // Orphan cull runs asynchronously on the server (deleting >100k files
+    // exceeds any sane fetch timeout), so 202 "started" is a success here.
+    // Poll getThumbnailStatus for the shrinking orphan count afterwards.
     async cullOrphans(section = 'images') {
         this._assertServerMode();
         const resp = await this.fetchWithTimeout(`/api/thumbnails/cull-orphans?section=${section}`, { method: 'POST' });
-        if (!resp.ok) throw new Error(`Failed to cull orphans: ${resp.status}`);
+        if (resp.status !== 200 && resp.status !== 202) throw new Error(`Failed to cull orphans: ${resp.status}`);
         return resp.json();
     }
 

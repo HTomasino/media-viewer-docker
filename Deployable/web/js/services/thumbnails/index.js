@@ -76,6 +76,10 @@ export class ThumbnailService {
         // Thumbnail responses carry X-File-Mtime — record it so subsequent
         // getThumbnailUrl/getMediaUrl calls version their URLs with ?v=<mtime>.
         img.addEventListener('load', () => {
+            // A previously-unloaded item may carry a stale inline min-height
+            // measured at unload time (different viewport/reflow) — once the
+            // real thumbnail is in place, content defines the height again.
+            if (container.style.minHeight) container.style.minHeight = '';
             // The <img> load itself can't expose headers; piggyback a cached
             // HEAD probe only when the mtime for this path is still unknown.
             if (!apiService.fileVersionParam(fileObj.path)) {

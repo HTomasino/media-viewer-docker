@@ -138,13 +138,21 @@ export const configState = {
             ? true
             : localStorage.getItem('sidebarCollapsed') === 'true';
         this.applySidebarState();
+        // Breakpoint flips at runtime (resize/rotation) must re-apply — the
+        // desktop strip and the mobile drawer use different CSS classes.
+        window.matchMedia('(max-width: 768px)').addEventListener?.('change', () => {
+            this.loadSidebarState();
+        });
     },
 
     /**
      * Single source of truth for sidebar visibility. On mobile the sidebar
      * is a fixed slide-in drawer: collapsed = off-canvas (translateX),
      * open = .sidebar-drawer-open with the backdrop visible. On desktop it's
-     * the classic strip and .collapsed narrows it. _applySectionUI calls
+     * the classic strip and .collapsed slides it out (margin-left). The
+     * desktop .collapsed class was previously never applied — the reported
+     * "refuses to hide" bug — while loadSidebarState force-set collapsed on
+     * mobile, producing the inconsistent behavior. _applySectionUI calls
      * this on every section entry so the state always settles to the
      * persisted choice; body.reader-open (reader) hides it entirely on all
      * breakpoints.
@@ -152,9 +160,17 @@ export const configState = {
     applySidebarState() {
         const sidebar = document.getElementById('sidebar');
         const backdrop = document.getElementById('sidebar-backdrop');
+        const isMobile = window.matchMedia('(max-width: 768px)').matches;
         const open = !this.sidebarCollapsed;
-        sidebar?.classList.toggle('sidebar-drawer-open', open);
-        backdrop?.classList.toggle('visible', open);
+        if (isMobile) {
+            sidebar?.classList.toggle('sidebar-drawer-open', open);
+            sidebar?.classList.remove('collapsed');
+            backdrop?.classList.toggle('visible', open);
+        } else {
+            sidebar?.classList.toggle('collapsed', this.sidebarCollapsed);
+            sidebar?.classList.remove('sidebar-drawer-open');
+            backdrop?.classList.remove('visible');
+        }
     },
 
     async init() {

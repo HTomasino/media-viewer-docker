@@ -3,7 +3,7 @@
  */
 
 import { VirtualizedChunker } from './chunker.js';
-import { galleryState } from '../../core/core-registry.js';
+import { galleryState, configState } from '../../core/core-registry.js';
 import { thumbnailService } from '../../services/service-registry.js';
 import { showNotification, escapeHtml } from '../../utils/utils-registry.js';
 import { getChapterCount, parseChapterName } from '../../utils/utils-registry.js';
@@ -40,12 +40,42 @@ export class Gallery {
             onItemRender: (item, index) => this.renderItem(item, index),
             onItemEnterViewport: (el) => this.loadItemThumbnail(el),
             onItemLeaveViewport: (el) => this.unloadItemThumbnail(el),
-            onSentinelVisible: () => this.onLoadMore()
+            onSentinelVisible: () => this.onLoadMore(),
+            onItemsExhausted: () => window.dispatchEvent(new CustomEvent('gallery:serverPageNeeded'))
         });
 
         this.renderedItems = new Map();
         this._routerAbort = null;
         this._installScrollRestoreListener();
+
+        // Phase 4: refresh cached read-state when a write commits so badges
+        // render synchronously from fresh data on the next render. Debounced:
+        // strip-mode reading fires saveProgress every 500ms, and the work is
+        // skipped entirely while the gallery is hidden (reader/splash open).
+        this._idbAbort = new AbortController();
+        this._idbRefreshTimer = null;
+        window.addEventListener('idb:changed', (e) => {
+            // NOTE: no hidden-gallery early return here. Reading happens in
+            // the reader, when the gallery is display:none — skipping hidden
+            // events dropped every reading write from the cache-refresh
+            // pipeline, so read badges went stale until the next visible
+            // write ("latest chapter read not updating" report). The
+            // invalidate + populate is cheap; only the render is gated on
+            // visibility (the debounced handler checks it again).
+            const seriesName = e.detail?.seriesName;
+            if (!seriesName) return;
+            // M6: capture the section at schedule time — a section switch
+            // during the debounce window would otherwise populate the cache
+            // under the NEW section's key with the OLD section's series.
+            const sectionAtSchedule = galleryState.section;
+            clearTimeout(this._idbRefreshTimer);
+            this._idbRefreshTimer = setTimeout(async () => {
+                galleryState.invalidateReadState(seriesName);
+                await galleryState.populateReadStateCache(seriesName);
+                if (getComputedStyle(this.container).display !== 'none' &&
+                    galleryState.section === sectionAtSchedule) this.render();
+            }, 300);
+        }, { signal: this._idbAbort.signal });
     }
 
     _installScrollRestoreListener() {
@@ -113,6 +143,27 @@ export class Gallery {
             });
         };
 
+        // Phase 4: refresh the in-memory read-state cache for the series (or
+        // every visible artist book) so badges render synchronously below.
+        this._populateReadStateForCurrentView();
+
+        // Phase 3: dense masonry layout for images + h-manga book grids
+        // (including the favorites-only flat book view — same content shape
+        // as the artist book grid, so the layout must match).
+        // NOTE (untested-risk): CSS columns visually reorder items relative
+        // to DOM order, so VirtualizedChunker's linear chunk math and scroll
+        // restore are not guaranteed against masonry reflow. Verify scroll
+        // restore + chunk unloading at 320/480/768/1024/1440 before relying
+        // on this for large sections; disable the class if drift appears.
+        const hmangaBookGrid = galleryState.section === SECTIONS.H_MANGA &&
+            (galleryState.currentArtist || !galleryState.folders.length || galleryState.favoritesOnly);
+        // Paheal-style dense thumb wall replaces the masonry experiment for
+        // the images section (site reference: rule34.paheal.net/post/list).
+        this.container.classList.toggle('paheal-grid',
+            galleryState.section === SECTIONS.IMAGES);
+        this.container.classList.toggle('gallery-masonry',
+            galleryState.section !== SECTIONS.IMAGES && hmangaBookGrid);
+
         this.container.innerHTML = '';
         this.renderedItems.clear();
         this.chunker.reset();
@@ -137,6 +188,165 @@ export class Gallery {
                 breadcrumbs.style.display = 'none';
             }
         }
+
+        this.renderFavoritesRail();
+    }
+
+    // Phase 3: desktop favorites rail (h-manga only — favoritesStore only
+    // has identifiers for h-manga artists and books; manga items have no
+    // identifier namespace). Lists favorited ARTISTS (click = drill into
+    // the artist's books, tag-selection semantics — no splash) and
+    // favorited BOOKS (click = open the reader directly).
+    async renderFavoritesRail() {
+        const layout = document.getElementById('section-layout');
+        const rail = document.getElementById('favorites-rail');
+        if (!layout || !rail) return;
+        const section = galleryState.section;
+        const show = section === SECTIONS.H_MANGA && !galleryState.currentArtist && window.innerWidth >= 1024;
+        layout.classList.toggle('has-rail', show);
+        rail.style.display = show ? 'block' : 'none';
+        if (!show) return;
+
+        const list = document.getElementById('favorites-rail-list');
+        list.innerHTML = '';
+        try {
+            const identifiers = await favoritesStore.getIdentifiers(section);
+            const entries = [];
+            // Favorited artists first...
+            for (const artist of galleryState.folders) {
+                if (identifiers.has('artist:' + (artist.path || artist.name))) {
+                    entries.push({ kind: 'artist', artist });
+                }
+            }
+            // ...then favorited books (parent/book identifiers), with the
+            // parent artist mapped so the reader can open them directly.
+            for (const artist of galleryState.folders) {
+                for (const chapter of artist.chapters || []) {
+                    const id = galleryState.getItemIdentifier(chapter, artist);
+                    if (id && identifiers.has(id)) {
+                        galleryState._chapterArtistMap.set(chapter, artist);
+                        entries.push({ kind: 'book', book: chapter, artist });
+                    }
+                }
+            }
+            if (!entries.length) {
+                list.innerHTML = '<p class="favorites-empty">No favorites yet — tap ★ on a card.</p>';
+                return;
+            }
+            entries.forEach(({ kind, artist, book }) => {
+                const card = document.createElement('button');
+                card.type = 'button';
+                card.className = 'favorites-rail-item';
+                if (kind === 'artist') {
+                    // Tag-selection semantics: drill into the artist's books
+                    // (setCurrentArtist + render), NOT a splash page.
+                    card.textContent = `👤 ${artist.name}`;
+                    card.addEventListener('click', () => {
+                        galleryState.setCurrentArtist(artist);
+                        this.render();
+                    });
+                    // Continue hint (fire-and-forget).
+                    Promise.resolve(progress.getArtistContinuePosition(artist.name, artist.chapters || [], section)).then((p) => {
+                        if (!p) return;
+                        const idx = p.chapterIndex ?? p.bookIndex;
+                        const span = document.createElement('span');
+                        span.className = 'favorites-rail-hint';
+                        const chapName = artist.chapters?.[idx]?.name;
+                        const { chapter: mainCh } = parseChapterName(chapName || String((idx ?? 0) + 1));
+                        span.textContent = `→ ${typeof mainCh === 'number' ? 'Ch.' + mainCh : mainCh}`;
+                        card.appendChild(span);
+                    }).catch(() => {});
+                } else {
+                    card.textContent = `📖 ${book.name}`;
+                    card.addEventListener('click', () => {
+                        const series = artist;
+                        const chapterIndex = series?.chapters?.indexOf(book) ?? -1;
+                        const resolvedIdx = chapterIndex >= 0
+                            ? chapterIndex
+                            : (series?.chapters?.findIndex(c => c.name === book.name) ?? -1);
+                        if (resolvedIdx < 0) {
+                            showNotification('Could not resolve chapter for this book', 'warning');
+                            return;
+                        }
+                        window.dispatchEvent(new CustomEvent('gallery:openReader', {
+                            detail: { series, chapterIndex: resolvedIdx }
+                        }));
+                    });
+                }
+                list.appendChild(card);
+            });
+        } catch (e) {
+            console.warn('[GALLERY] Favorites rail render failed:', e);
+        }
+    }
+
+    // Phase 4: populate the read-state cache for whichever series set is on
+    // screen (one getAll per series — cheap) so badge rendering is sync.
+    // The h-manga artist view caches PER BOOK (progress records are keyed by
+    // book name); the manga overview caches the series records.
+    async _populateReadStateForCurrentView() {
+        try {
+            if (galleryState.section === SECTIONS.H_MANGA) {
+                // Artist view: books are displayedItems; artist overview:
+                // each artist card's chapters are the books.
+                const books = galleryState.currentArtist
+                    ? galleryState.displayedItems
+                    : galleryState.displayedItems.flatMap(a => a.chapters || []);
+                for (const b of books) {
+                    if (b?.name) await galleryState.populateReadStateCache(b.name);
+                }
+                return;
+            }
+            if (galleryState.section === SECTIONS.MANGA) {
+                const series = galleryState.displayedItems.find(f => f.chapters);
+                if (series) await galleryState.populateReadStateCache(series.name);
+            }
+        } catch { /* cache is best-effort; badges fall back to async queries */ }
+    }
+
+    // _continuePositionFromCache mirrors progressStore.getContinuePosition's
+    // semantics over a cached records map (chapterIndex → record): prefer the
+    // most-recently-viewed incomplete chapter, else synthesize the next one.
+    _continuePositionFromCache(seriesName, cached) {
+        if (!cached.size) return null;
+        let best = null;
+        for (const rec of cached.values()) {
+            if (rec.isComplete) continue;
+            if (!best || (rec.lastViewedAt || 0) > (best.lastViewedAt || 0)) best = rec;
+        }
+        if (best) return { seriesName, chapterIndex: best.chapterIndex, pageIndex: best.pageIndex || 0 };
+        const highest = Math.max(...[...cached.keys()]);
+        return { seriesName, chapterIndex: highest + 1, pageIndex: 0, synthesized: true };
+    }
+
+    // _artistContinueFromCache mirrors progressStore.getArtistContinuePosition
+    // over per-book cache entries (book name → records map), preferring the
+    // most-recently-viewed incomplete book. Returns:
+    //   undefined — no book of this artist is in the cache (caller should
+    //               fall back to the IDB query);
+    //   null      — books ARE cached but none has an incomplete record
+    //               (fully-read artist: no badge, and NO fallback query);
+    //   { bookIndex, bookName } — the continue candidate.
+    _artistContinueFromCache(series) {
+        let best = null;
+        let anyCached = false;
+        for (let i = 0; i < (series.chapters || []).length; i++) {
+            const book = series.chapters[i];
+            if (!book?.name) continue;
+            const cached = galleryState._readStateCache.get(`${galleryState.section}|${book.name}`);
+            if (!cached) continue;
+            anyCached = true;
+            let latest = null;
+            for (const rec of cached.values()) {
+                if (rec.isComplete) continue;
+                if (!latest || (rec.lastViewedAt || 0) > (latest.lastViewedAt || 0)) latest = rec;
+            }
+            if (!latest) continue; // fully-read book: not a continue candidate
+            if (!best || (latest.lastViewedAt || 0) > (best.lastViewedAt || 0)) {
+                best = { bookIndex: i, bookName: book.name, lastViewedAt: latest.lastViewedAt || 0 };
+            }
+        }
+        return anyCached ? (best || null) : undefined;
     }
 
     renderItem(item, index) {
@@ -184,18 +394,23 @@ export class Gallery {
     createSeriesStructure(div, series) {
         const title = document.createElement('div');
         title.className = 'gallery-item-info';
-        const label = galleryState.section === SECTIONS.H_MANGA ? 'Books' : 'Chapters';
-        // Manga chapters are expected to be numbered; named extras inflate
-        // the count. H-Manga books are commonly free-form ("An Erotic
-        // Novel Kind of Girl! (Comic X-Eros #89)") and should still be
-        // counted individually.
+        // Ravenscans-style series card (.bsx): cover with a chapter-count
+        // badge overlay on the cover's corner (.epxs pattern), title below
+        // the cover.
         const count = getChapterCount(series.chapters, {
             skipNonNumeric: galleryState.section === SECTIONS.MANGA
         });
         title.innerHTML = `
             <div class="gallery-item-title">${escapeHtml(series.name)}</div>
-            <div class="text-sm" style="color:#ccc;">${count} ${label}</div>
         `;
+        div.classList.add('series-card');
+        // Chapter-count badge ON the cover (ravenscans .epxs placement).
+        const badge = document.createElement('span');
+        badge.className = 'cover-chapter-badge';
+        badge.textContent = galleryState.section === SECTIONS.H_MANGA
+            ? `${series.chapters?.length || 0} books`
+            : `${count} ch`;
+        div.appendChild(badge);
         div.appendChild(title);
 
         // Add a placeholder badge slot up front so the layout reserves space
@@ -211,6 +426,8 @@ export class Gallery {
 
         div.addEventListener('click', () => {
             if (galleryState.section === SECTIONS.H_MANGA) {
+                // Artist selection = tag-selection semantics: drill into the
+                // artist's books directly (no splash).
                 galleryState.setCurrentArtist(series);
                 this.render();
             } else if (galleryState.section === SECTIONS.MANGA) {
@@ -240,6 +457,14 @@ export class Gallery {
             <div class="text-sm" style="color:#ccc;">${pageCount} Pages</div>
         `;
         div.appendChild(title);
+
+        // Ravenscans-style cover badge: page count on the cover corner.
+        if (pageCount > 0) {
+            const badge = document.createElement('span');
+            badge.className = 'cover-chapter-badge';
+            badge.textContent = `${pageCount}p`;
+            div.appendChild(badge);
+        }
 
         this.addFavoriteBadge(div, book);
 
@@ -325,7 +550,16 @@ export class Gallery {
                 }, el, false, section, options);
             }
         } else {
-            if (item.chapters?.[0]?.images?.[0]?.path) {
+            // For manga sections, prefer coverPath over first chapter image for thumbnails
+            if (item.coverPath && !item.coverPath.startsWith('http')) {
+                const options = { index, total };
+                if (nextItem?.coverPath) options.nextPath = nextItem.coverPath;
+                if (prevItem?.coverPath) options.prevPath = prevItem.coverPath;
+                thumbnailService.loadThumbnail({
+                    path: item.coverPath,
+                    type: 'image'
+                }, el, false, section, options);
+            } else if (item.chapters?.[0]?.images?.[0]?.path) {
                 const thumbImg = item.chapters[0].images[0];
                 const options = { index, total };
                 if (nextItem?.chapters?.[0]?.images?.[0]?.path) options.nextPath = nextItem.chapters[0].images[0].path;
@@ -339,25 +573,39 @@ export class Gallery {
         }
     }
 
-    // Called when item leaves viewport (+margin) - unload to free memory
+    // Called when item leaves viewport (+margin).
+    //
+    // Server mode: thumbnails are TRANSCODED server-side (/api/thumbnail,
+    // config-sized) and HTTP-cached — they are tiny compared to originals,
+    // and unloading them caused the reported mobile layout undulation: each
+    // leave pinned an inline min-height measured at unload time, each
+    // re-enter inserted a fresh <img> whose natural height disagreed with
+    // the pin, and the grid reflowed on every enter/leave cycle. Server
+    // thumbnails are also browser-cached, so keeping them mounted costs
+    // little memory. Unloading is therefore disabled in server mode.
+    //
+    // Client mode still unloads: those thumbnails are blob: URLs of
+    // full-size local files, which DO need revocation.
     unloadItemThumbnail(el) {
+        if (configState.isServerMode()) return;
+
         const img = el.querySelector('img');
         const video = el.querySelector('video');
-        
+
         if (img) {
             // Set min-height before removing to preserve layout
             if (!el.style.minHeight) {
                 el.style.minHeight = `${el.offsetHeight}px`;
             }
-            
+
             // Revoke blob URL to free memory
             if (img.src?.startsWith('blob:')) {
                 URL.revokeObjectURL(img.src);
             }
-            
+
             img.remove();
         }
-        
+
         if (video) {
             video.pause();
             if (video.src?.startsWith('blob:')) {
@@ -365,7 +613,7 @@ export class Gallery {
             }
             video.remove();
         }
-        
+
         // Remove placeholders (image thumbnail placeholder, error placeholder,
         // and the video ▶ fallback placeholder)
         const placeholder = el.querySelector('.thumb-placeholder, [data-error-placeholder], [data-video-placeholder]');
@@ -397,9 +645,15 @@ export class Gallery {
         // artist badge must aggregate across all the artist's books (querying
         // by artist name would always miss — key mismatch). Pick the
         // most-recently-viewed book with an incomplete record and continue
-        // there.
+        // there. Phase 4: when the per-book cache has records, derive the
+        // position synchronously instead of an IDB round-trip per book.
         if (galleryState.section === SECTIONS.H_MANGA && Array.isArray(series.chapters)) {
-            const artistProgress = await progress.getArtistContinuePosition(series.name, series.chapters, galleryState.section);
+            // undefined = nothing cached for this artist → IDB fallback;
+            // null = cached but fully read → no badge, no query (M7).
+            const cachedProgress = this._artistContinueFromCache(series);
+            const artistProgress = cachedProgress === undefined
+                ? await progress.getArtistContinuePosition(series.name, series.chapters, galleryState.section)
+                : cachedProgress;
             if (!artistProgress) {
                 placeholder.remove();
                 return;
@@ -423,7 +677,11 @@ export class Gallery {
             return;
         }
 
-        const progressData = await progress.getContinuePosition(series.name, galleryState.section);
+        // Phase 4: read the in-memory cache when populated (synchronous badge
+        // render); fall back to the IDB query otherwise.
+        const cached = galleryState._readStateCache.get(`${galleryState.section}|${series.name}`);
+        const progressData = cached ? this._continuePositionFromCache(series.name, cached)
+            : await progress.getContinuePosition(series.name, galleryState.section);
         // Synthesized "next chapter" position (all recorded chapters
         // complete) past the actual chapter list means the series is fully
         // read — no Continue badge.
@@ -458,21 +716,37 @@ export class Gallery {
 
     /**
      * Per-book read badge for the h-manga artist view: shows "Read ✓" once
-     * every recorded page/chapter of the book is complete. Fire-and-forget —
-     * the badge only appears when the async IDB query confirms it, so cards
-     * without progress stay unchanged.
+     * every recorded page/chapter of the book is complete. Renders
+     * SYNCHRONOUSLY from galleryState's in-memory read-state cache when it
+     * has records for this book (Phase 4), falling back to the async IDB
+     * query otherwise — cards without progress stay unchanged either way.
      */
     addBookReadBadge(div, book) {
         if (!book?.name) return;
         const info = div.querySelector('.gallery-item-info');
         if (!info) return;
+        // Sync path: the artist-view cache is keyed per book so every record
+        // of this book is already in memory.
+        const cached = galleryState._readStateCache.get(`${galleryState.section}|${book.name}`);
+        if (cached) {
+            let fullyRead = cached.size > 0;
+            for (const rec of cached.values()) {
+                if (!rec.isComplete) { fullyRead = false; break; }
+            }
+            if (fullyRead) this._appendReadBadge(info);
+            return;
+        }
         progress.isSeriesFullyRead(book.name, galleryState.section).then((read) => {
             if (!read) return;
-            const badge = document.createElement('span');
-            badge.className = 'read-badge';
-            badge.textContent = 'Read ✓';
-            info.appendChild(badge);
+            this._appendReadBadge(info);
         }).catch(() => {});
+    }
+
+    _appendReadBadge(info) {
+        const badge = document.createElement('span');
+        badge.className = 'read-badge';
+        badge.textContent = 'Read ✓';
+        info.appendChild(badge);
     }
 
     addFavoriteBadge(div, item) {

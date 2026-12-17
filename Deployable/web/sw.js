@@ -1,4 +1,18 @@
 // Media Viewer Service Worker v39
+// v62:
+//  - Fix poisoned thumbnail cache: apiCacheFirst no longer caches responses
+//    with Cache-Control: no-store. The backend marks DEFERRED (original
+//    served while the thumbnail generates) and PLACEHOLDER (broken-image
+//    stub) responses no-store; previously a 200 PLACEHOLDER was cached under
+//    the ?v=<mtime>-stamped key and then served forever with no
+//    revalidation, freezing the dark broken-image tile on gallery covers
+//    even after the backend regenerated the real thumbnail.
+// v61:
+//  - Recent Books sort fix: books sort by their own newest image mtime
+//    (falling back to the artist's updated_at only when a book has no
+//    mtime data) instead of the artist's updated_at â€” adding a new book
+//    to an artist previously lifted ALL of that artist's books to the
+//    top of the Recent Books view as a block.
 // v39:
 //  - Strict sequential image loading: in reader sequential mode each image
 //    must finish downloading before the next src is set (initial batch,
@@ -132,7 +146,7 @@
 //  - parseChapterName returns the stripped name in non-numeric fallback
 //    branches for consistency with its numeric branches.
 
-const CACHE_NAME = 'media-viewer-v47';
+const CACHE_NAME = 'media-viewer-v63';
 const API_CACHE_NAME = 'media-viewer-api-v2';
 const API_CACHE_MAX_ENTRIES = 50;
 
@@ -160,6 +174,34 @@ const API_CACHE_PATHS = [
 // including the streamed nocache variants.
 const MEDIA_CACHE_PATHS = ['/api/media/', '/api/thumbnail/'];
 
+// M6: auth posture, learned from /api/config responses. Defaults false so a
+// never-configured server keeps the old caching behavior.
+let authEnabled = false;
+
+// apiConfigPassthrough serves /api/config from the network and updates the
+// authEnabled flag from its body. Never cached â€” the auth posture must be
+// authoritative on every load.
+async function apiConfigPassthrough(request) {
+  try {
+    const response = await fetch(request);
+    if (response && response.ok) {
+      try {
+        const body = await response.clone().json();
+        authEnabled = body.authEnabled === true;
+        if (authEnabled) {
+          // Purge any pre-auth cached tag data.
+          caches.delete(API_CACHE_NAME).catch(() => {});
+        }
+      } catch { /* body parse failure leaves authEnabled unchanged */ }
+    }
+    return response;
+  } catch (e) {
+    return new Response(JSON.stringify({ error: 'Offline' }), {
+      status: 503, headers: { 'Content-Type': 'application/json' }
+    });
+  }
+}
+
 function isApiCacheable(pathname) {
   // Exact match against the allowlist (the tags endpoints have sub-paths like
   // /api/tags/stats and /api/tags/:tag/files â€” only /api/tags and /api/tags/stats
@@ -174,7 +216,7 @@ function isVersionedMediaUrl(url) {
 
 // Query params that vary with the request's POSITION in a listing (index,
 // total, next/prev path context, preload count) but do NOT change the image
-// bytes the server returns — the backend only uses them to compute the
+// bytes the server returns â€” the backend only uses them to compute the
 // X-Preload-* response headers. Without normalizing these away, the same
 // image viewed from two different positions (tag-filtered list, different
 // chapter length, modal vs reader) would be stored under two distinct URLs
@@ -191,7 +233,7 @@ function mediaCacheKey(url) {
   // Sort params so keys are insensitive to insertion order: the backend-built
   // preload URLs ('width=..&dpr=..&nocache=1&index=..') and client-built
   // getMediaUrl URLs ('section=..&width=..&v=..') order params differently,
-  // and Cache Storage keys are exact strings — without sorting, the same
+  // and Cache Storage keys are exact strings â€” without sorting, the same
   // param set in a different order would be two entries.
   const sorted = [...canonical.searchParams.entries()].sort(([a], [b]) =>
     a < b ? -1 : a > b ? 1 : 0
@@ -208,7 +250,7 @@ const apiCacheOrder = new Map();
 // Media entries get their own cache + LRU so a batch of large image blobs
 // can't evict the small JSON entries (files/folders/tags) that the UI
 // depends on for fast section loads.
-const MEDIA_CACHE_NAME = 'media-viewer-media-v1';
+const MEDIA_CACHE_NAME = 'media-viewer-media-v2';
 const MEDIA_CACHE_MAX_ENTRIES = 200;
 const mediaCacheOrder = new Map();
 // User-configurable cap (SET_MEDIA_CACHE_LIMIT message from the page).
@@ -364,7 +406,7 @@ function putApiCacheEntry(cache, request, response) {
 // putMediaCacheEntry stores a version-stamped media response and enforces a
 // dedicated LRU bound (mediaCacheLimit, user-configurable), separate from the
 // JSON API LRU so image blobs can't evict files/folders/tags entries.
-// `key` is the canonical mediaCacheKey(url) string — position-only params
+// `key` is the canonical mediaCacheKey(url) string â€” position-only params
 // (index/total/nextPaths/prevPaths/preloadCount) are already stripped so the
 // same image maps to exactly one entry regardless of where it was viewed.
 function putMediaCacheEntry(cache, key, response) {
@@ -396,7 +438,7 @@ async function apiCacheFirst(request) {
   const key = mediaCacheKey(request.url);
   const cached = await cache.match(new Request(key));
   if (cached) {
-    // LRU touch on hit — derive from the same function that built the stored
+    // LRU touch on hit â€” derive from the same function that built the stored
     // key so a future param-list change can't desync the order map.
     mediaCacheOrder.delete(key);
     mediaCacheOrder.set(key, Date.now());
@@ -406,7 +448,11 @@ async function apiCacheFirst(request) {
     // Fetch the ORIGINAL request (never the canonical URL): index/total/
     // nextPaths must reach the server for its preload-header computation.
     const response = await fetch(request);
-    if (response && response.ok) {
+    // Never cache no-store responses: the backend marks DEFERRED (original
+    // served while the thumb generates) and PLACEHOLDER (broken-image stub)
+    // responses no-store. Caching either would freeze a temporary or broken
+    // image under a ?v=<mtime>-stamped key that is never revalidated.
+    if (response && response.ok && !/no-store/.test(response.headers.get('Cache-Control') || '')) {
       putMediaCacheEntry(cache, key, response.clone());
     }
     return response;
@@ -427,12 +473,28 @@ self.addEventListener('fetch', (event) => {
   // media/thumbnail GETs cache-first, and everything else (POST
   // scan/reindex/tags, unversioned media) network-only.
   if (url.pathname.startsWith('/api/')) {
+    // Learn the auth posture from /api/config responses (M6): when auth is
+    // enabled, tag data becomes user-scoped, so the SW must never serve it
+    // from cache (a stale pre-auth entry would leak gated tag names, and a
+    // logged-out client must not be served signed-in data).
+    if (url.pathname === '/api/config') {
+      event.respondWith(apiConfigPassthrough(event.request));
+      return;
+    }
     if (event.request.method === 'GET' && isVersionedMediaUrl(url)) {
       // Cache-first: the ?v=<mtime> version param guarantees freshness, so
       // a cache hit can be served without revalidation. Background update
       // keeps the LRU order fresh.
       event.respondWith(apiCacheFirst(event.request));
     } else if (event.request.method === 'GET' && isApiCacheable(url.pathname)) {
+      if (authEnabled) {
+        event.respondWith(
+          fetch(event.request).catch(() => new Response(JSON.stringify({ error: 'Offline' }), {
+            status: 503, headers: { 'Content-Type': 'application/json' }
+          }))
+        );
+        return;
+      }
       event.respondWith(apiStaleWhileRevalidate(event.request));
     } else {
       // Mutations and streaming endpoints: never cache. On network failure

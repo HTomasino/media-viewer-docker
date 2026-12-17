@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sign in — Media Viewer</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; background: #060606; color: #d4d4d4; }
+  .card { background: #0d0d0d; border-radius: 12px; padding: 2rem; width: min(340px, 90vw); box-shadow: 0 8px 32px rgba(0,0,0,.4); }
+  h1 { font-size: 1.1rem; margin: 0 0 1.25rem; text-align: center; font-weight: 600; }
+  input { width: 100%; box-sizing: border-box; padding: .65rem .75rem; margin-bottom: .75rem; border: 1px solid #262626; border-radius: 8px; background: #141414; color: #d4d4d4; font-size: 1rem; }
+  input:focus { outline: none; border-color: #d32f2f; }
+  button { width: 100%; padding: .65rem; border: 0; border-radius: 8px; background: #d32f2f; color: #fff; font-size: 1rem; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .6; }
+  .error { color: #ef5350; font-size: .85rem; min-height: 1.2em; margin-bottom: .5rem; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Media Viewer</h1>
+  <form id="login-form">
+    <div class="error" id="error"></div>
+    <input id="username" name="username" autocomplete="username" placeholder="Username" required autofocus>
+    <input id="password" name="password" type="password" autocomplete="current-password" placeholder="Password" required>
+    <button type="submit" id="submit">Sign in</button>
+  </form>
+</div>
+<script>
+// If a valid session already exists (e.g. the user was bounced here by a
+// stale-tab 401 but the cookie recovered, or they navigated manually), go
+// straight back instead of showing a pointless form — breaks the mobile
+// login loop where a dead-cookie browser keeps bouncing.
+fetch('/api/auth/me', { credentials: 'include' }).then(r => {
+  if (r.ok) location.href = returnTarget();
+}).catch(() => {});
+
+// Return path: preserved by apiService's 401 handler before the redirect.
+// The stored value is a hash route ("#/gallery:images") — it belongs on the
+// app root, not on the login page itself.
+function returnTarget() {
+  try {
+    const ret = sessionStorage.getItem('loginReturn');
+    if (ret) { sessionStorage.removeItem('loginReturn'); return '/' + ret; }
+  } catch { /* private mode */ }
+  return '/';
+}
+
+const form = document.getElementById('login-form');
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const err = document.getElementById('error');
+  const btn = document.getElementById('submit');
+  err.textContent = '';
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      credentials: 'include',
+      body: JSON.stringify({
+        username: document.getElementById('username').value.trim(),
+        password: document.getElementById('password').value,
+      }),
+    });
+    if (res.ok) {
+      location.href = returnTarget();
+      return;
+    }
+    const body = await res.json().catch(() => ({}));
+    err.textContent = body.error || 'Sign-in failed';
+  } catch {
+    err.textContent = 'Network error';
+  } finally {
+    btn.disabled = false;
+  }
+});
+</script>
+</body>
+</html>

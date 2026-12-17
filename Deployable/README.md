@@ -112,6 +112,13 @@ The shipped `web/` frontend is an ES6 modular single-page application with a ser
 - **Favorites & progress**: Client-side IndexedDB stores favorites, reading progress, and cache handles for offline/fallback directory selection.
 - **Responsive images**: The backend delivers viewport-sized images; the frontend requests `width`, `height`, `dpr`, and `nocache` parameters and uses `X-Preload-Previous` / `X-Preload-Next` headers to prefetch adjacent pages.
 - **Resource management**: `blob:` URLs created for preloaded images are revoked when the modal/reader closes to prevent memory leaks.
+- **Authentication** (optional, `auth.enabled: true`): Manga stays public; all other sections require sign-in. `login.html` handles sign-in; the header shows an account menu with logout when a session is active. See [`docs/authentication.md`](../docs/authentication.md).
+
+---
+
+## Authentication
+
+Manga is public; all other sections require sign-in when `auth.enabled: true` in `config.json`. Users live in an AES-256-GCM-encrypted `users.json` next to `config.json`; the first `POST /api/auth/register` bootstraps an admin account. Full details: [`docs/authentication.md`](../docs/authentication.md).
 
 ---
 

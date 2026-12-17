@@ -49,5 +49,11 @@
     "bot_token": "",
     "recipient_id": "",
     "cooldown_sec": 3600
+  },
+  "auth": {
+    "_comment": "Optional auth. enabled=false = all sections public. enabled=true: manga stays public; images/h-manga + tag mutations/logs/metrics/scan triggers require sign-in. First /api/auth/register bootstraps an admin; later registrations need an admin session (or set allow_registration=false). Container deployments MUST also set MV_USERS_DIR=/app/data (the compose file already does) — users.json lands on the data volume and survives updates; without it auth-enabled deployments fail closed at boot because /app is read-only for the runtime user. Rotating the secret (delete users.json to regenerate) logs every client out.",
+    "enabled": false,
+    "allow_registration": true,
+    "admin_listen_addr": ":3001"
   }
 }

@@ -416,9 +416,11 @@ class TagManagementApp {
     startConsolePolling() {
         // Single poller for the whole page lifetime; visibility of the
         // console view is handled by switchView, and pause skips appends.
+        // Phase 5: also pause while the tab is hidden (document.hidden) so a
+        // background tab doesn't poll needlessly.
         this.pollConsole();
         this.consoleTimer = setInterval(() => {
-            if (this.currentView === 'console' && !this.consolePaused) {
+            if (this.currentView === 'console' && !this.consolePaused && !document.hidden) {
                 this.pollConsole();
             }
         }, 3000);
@@ -832,6 +834,28 @@ class TagManagementApp {
         try {
             showNotification('Culling orphaned thumbnails...', 'info');
             const result = await apiService.cullOrphans('images');
+
+            if (result.status === 'started') {
+                // Deleting runs in the background server-side (100k+ deletes
+                // would blow past any fetch timeout). Poll the status card so
+                // the Orphaned count visibly drops to its final value.
+                showNotification(`Orphan cull started (${result.total_orphans} file(s))`, 'info');
+                const pollInterval = setInterval(async () => {
+                    try {
+                        const status = await apiService.getThumbnailStatus('images');
+                        this.renderThumbnailStatus(status);
+                        if ((status?.orphaned || 0) === 0) {
+                            clearInterval(pollInterval);
+                            showNotification('Orphan cull complete', 'success');
+                        }
+                    } catch (e) {
+                        console.error('[TAG-MGMT] Cull poll error:', e);
+                    }
+                }, 3000);
+                // Cap polling so a pathological cull doesn't leave a timer running.
+                setTimeout(() => clearInterval(pollInterval), 30 * 60 * 1000);
+                return;
+            }
 
             if (result.deleted === 0) {
                 showNotification('No orphaned thumbnails found', 'success');

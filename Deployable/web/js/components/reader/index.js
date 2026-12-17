@@ -92,7 +92,12 @@ export class MangaReader {
 
     show() {
         this.container.style.display = 'flex';
-        document.getElementById('gallery-container').style.display = 'none';
+        // Hide the WHOLE gallery surface — the Phase-3 #section-layout
+        // wrapper (grid + favorites rail) occupies layout space even when
+        // the inner grid is display:none, which pushed the reader below
+        // the fold ("image renders under the footer bar" report).
+        const sectionLayout = document.getElementById('section-layout');
+        if (sectionLayout) sectionLayout.style.display = 'none';
         document.getElementById('gallery-breadcrumbs').style.display = 'none';
         document.getElementById('manga-settings-section').style.display = 'block';
         document.getElementById('global-tags-section').style.display = 'none';
@@ -539,6 +544,13 @@ export class MangaReader {
             img.dataset.placeholder = 'true';
             img.alt = `Page ${i + 1}`;
             img.className = 'manga-page';
+            // Phase 5: prioritize the first 3 images; the rest stay lazy so
+            // bandwidth concentrates on what the reader sees first.
+            if (i < 3) {
+                img.setAttribute('fetchpriority', 'high');
+            } else {
+                img.loading = 'lazy';
+            }
             // Inline min-height ensures layout space even before CSS paints.
             // Removed in applyUrlToImage / loadPageImage once the real src is set.
             img.style.minHeight = this.PLACEHOLDER_HEIGHT;
@@ -654,6 +666,13 @@ export class MangaReader {
             img.dataset.placeholder = 'true';
             img.alt = `Page ${i + 1}`;
             img.className = 'manga-page';
+            // Phase 5: prioritize the first 3 images; the rest stay lazy so
+            // bandwidth concentrates on what the reader sees first.
+            if (i < 3) {
+                img.setAttribute('fetchpriority', 'high');
+            } else {
+                img.loading = 'lazy';
+            }
             // Inline min-height ensures layout space even before CSS paints.
             // Removed in applyUrlToImage / loadPageImage once the real src is set.
             img.style.minHeight = this.PLACEHOLDER_HEIGHT;
@@ -1318,7 +1337,7 @@ export class MangaReader {
         }
     }
 
-    close() {
+    async close() {
         // If the user closes from the last page of the chapter in page
         // mode, they have finished reading it. Strip mode marks complete
         // via the scroll threshold — but that threshold (scrollTop +
@@ -1327,21 +1346,29 @@ export class MangaReader {
         // keeps growing as images load, so 0.9 can be unreachably high for
         // a while). Closing at/near the true bottom completes the chapter
         // here too: bottom is "scrollTop + clientHeight >= scrollHeight".
+        // Phase 4: await the end-of-chapter write (capped at 1.5s) so an
+        // immediate back-nav can't race the IndexedDB commit — previously
+        // markComplete/saveProgress were fire-and-forget and the gallery's
+        // synchronous render could read stale state.
+        const writes = [];
         if (readerState.isAtLastPage()) {
-            readerState.markComplete();
+            writes.push(readerState.markComplete());
         } else if (readerState.mode === READER_CONFIG.MODES.STRIP) {
             const bottomGap = this.wrapper.scrollHeight -
                 (this.wrapper.scrollTop + this.wrapper.clientHeight);
             // 2px slack absorbs rounding; anything more means the user
             // genuinely stopped short of the end.
             if (bottomGap <= 2) {
-                readerState.markComplete();
+                writes.push(readerState.markComplete());
             } else {
-                readerState.saveProgress();
+                writes.push(readerState.saveProgress());
             }
         } else {
-            readerState.saveProgress();
+            writes.push(readerState.saveProgress());
         }
+        // UI stays non-blocking: cap the wait so a hung IndexedDB can't
+        // stall close() — the write itself continues in the background.
+        await Promise.race([Promise.allSettled(writes), new Promise(r => setTimeout(r, 1500))]);
         this.cleanup();
 
         // Abort event listeners
@@ -1350,7 +1377,11 @@ export class MangaReader {
         if (this._clickAbort) { this._clickAbort.abort(); this._clickAbort = null; }
 
         this.container.style.display = 'none';
-        document.getElementById('gallery-container').style.display = 'grid';
+        // Restore the gallery surface. The gallery render() path sets the
+        // inner container's display (grid/flex) per section, so only the
+        // wrapper needs to be un-hidden here.
+        const sectionLayout = document.getElementById('section-layout');
+        if (sectionLayout) sectionLayout.style.display = '';
         document.getElementById('manga-settings-section').style.display = 'none';
         document.getElementById('global-tags-section').style.display = 'block';
 

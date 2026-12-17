@@ -127,6 +127,18 @@ decisions already baked in:
 - There is **no `first_byte_grace_sec` field** — the write-rate middleware
   uses `write_timeout_sec` as its initial grace period (see
   `MinWriteRateMiddleware` in `backend/main.go`).
+- **Auth (optional)**: set `auth.enabled: true` to require sign-in for the
+  images/h-manga sections (manga stays public). The compose file already
+  sets `MV_USERS_DIR=/app/data`, which places the encrypted `users.json`
+  on the data volume so users survive container updates — **do not remove
+  that env var, and do not replace the config bind-mount with a volume**:
+  the server always reads `/app/config.json` (see the `ENTRYPOINT` in
+  `backend/Dockerfile`), and `/app` itself is read-only for the runtime
+  user (uid 1000), so without `MV_USERS_DIR` an auth-enabled deployment
+  fails closed at boot with `open /app/users.json.tmp: permission denied`.
+  Rotating `auth_secret` (or deleting `users.json` on the volume to
+  regenerate it) logs every client out — re-login required. Full spec:
+  `docs/authentication.md` in the repo.
 
 ## 4. Build & run
 

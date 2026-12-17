@@ -18,7 +18,7 @@ export function showNotification(message, type = 'info', duration = 3000) {
     notification.className = `notification-toast notification-${type}`;
     
     const colors = {
-        info: '#6366f1',
+        info: '#d32f2f',
         success: '#22c55e',
         error: '#ef4444',
         warning: '#f59e0b',

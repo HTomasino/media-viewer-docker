@@ -1,15 +1,15 @@
 /* styles.css */
 :root {
-    --bg-base: #fafafa;
-    --bg-surface: #ffffff;
-    --bg-elevated: #f0f0f0;
-    --text-main: #111827;
-    --text-muted: #6b7280;
-    --primary: #4f46e5;
-    --primary-hover: #4338ca;
-    --danger: #ef4444;
-    --danger-hover: #dc2626;
-    --border: #e5e7eb;
+    --bg-base: #060606;
+    --bg-surface: #0d0d0d;
+    --bg-elevated: #141414;
+    --text-main: #d4d4d4;
+    --text-muted: #8a8a8a;
+    --primary: #d32f2f;
+    --primary-hover: #ef5350;
+    --danger: #d32f2f;
+    --danger-hover: #ef5350;
+    --border: #262626;
     --radius-md: 8px;
     --radius-lg: 12px;
     --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
@@ -19,16 +19,16 @@
 }
 
 body.dark-mode {
-    --bg-base: #0f111a;
-    --bg-surface: #1e2130;
-    --bg-elevated: #2a2e42;
-    --text-main: #f8fafc;
-    --text-muted: #cbd5e1;
-    --primary: #6366f1;
-    --primary-hover: #818cf8;
-    --danger: #ef4444;
-    --danger-hover: #f87171;
-    --border: #334155;
+    --bg-base: #060606;
+    --bg-surface: #0d0d0d;
+    --bg-elevated: #141414;
+    --text-main: #d4d4d4;
+    --text-muted: #8a8a8a;
+    --primary: #d32f2f;
+    --primary-hover: #ef5350;
+    --danger: #d32f2f;
+    --danger-hover: #ef5350;
+    --border: #262626;
     --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.3);
     --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4);
     --safe-area-bottom: env(safe-area-inset-bottom, 0px);
@@ -241,7 +241,7 @@ body.dark-mode .sidebar {
 }
 
 .nav-btn.active {
-    background-color: rgba(99, 102, 241, 0.1);
+    background-color: rgba(211, 47, 47, 0.1);
     color: var(--primary);
 }
 
@@ -338,9 +338,9 @@ body.dark-mode .sidebar {
 }
 
 .tag-btn:hover {
-    background-color: rgba(99, 102, 241, 0.1);
+    background-color: rgba(211, 47, 47, 0.1);
     color: var(--primary);
-    border-color: rgba(99, 102, 241, 0.3);
+    border-color: rgba(211, 47, 47, 0.3);
 }
 
 .tag-btn .tag-name {
@@ -370,9 +370,9 @@ body.dark-mode .sidebar {
 }
 
 .tag:hover {
-    background-color: rgba(99, 102, 241, 0.1);
+    background-color: rgba(211, 47, 47, 0.1);
     color: var(--primary);
-    border-color: rgba(99, 102, 241, 0.3);
+    border-color: rgba(211, 47, 47, 0.3);
 }
 
 .continue-badge {
@@ -413,6 +413,15 @@ body.dark-mode .sidebar {
     background: rgba(0, 0, 0, 0.5);
     color: var(--text-secondary, #aaa);
     border-radius: 50%;
+    z-index: 2;
+}
+
+/* Series-card (ravenscans layout): the info block sits below the cover, so
+   anchor overlay badges to the cover's TOP corners instead of the card
+   bottom, where they would overlap the title text. */
+.gallery-item.series-card .favorite-badge {
+    top: 8px;
+    bottom: auto;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -428,7 +437,7 @@ body.dark-mode .sidebar {
 }
 
 .favorite-badge.is-favorite {
-    background: var(--primary, #4CAF50);
+    background: var(--primary, #d32f2f);
     color: white;
 }
 
@@ -516,7 +525,7 @@ body.dark-mode .sidebar {
 }
 .input-group input:focus {
     border-color: var(--primary);
-    box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
+    box-shadow: 0 0 0 2px rgba(211, 47, 47, 0.2);
 }
 .btn-icon {
     background-color: var(--primary);
@@ -550,7 +559,7 @@ body.dark-mode .sidebar {
 
 .top-header {
     height: 70px;
-    background-color: rgba(255, 255, 255, 0.8);
+    background-color: rgba(6, 6, 6, 0.85);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
     border-bottom: 1px solid var(--border);
@@ -565,7 +574,7 @@ body.dark-mode .sidebar {
 }
 
 body.dark-mode .top-header {
-    background-color: rgba(30, 33, 48, 0.8);
+    background-color: rgba(6, 6, 6, 0.85);
 }
 
 .search-container {
@@ -577,11 +586,12 @@ body.dark-mode .top-header {
     width: 400px;
     border: 1px solid transparent;
     transition: var(--transition);
+    position: relative;
 }
 .search-container:focus-within {
     border-color: var(--primary);
     background-color: var(--bg-surface);
-    box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.1);
+    box-shadow: 0 0 0 3px rgba(211, 47, 47, 0.1);
 }
 .search-icon {
     width: 18px;
@@ -689,6 +699,83 @@ body.dark-mode .top-header {
     gap: 1.5rem;
 }
 
+/* Paheal-style dense thumbnail wall for the IMAGES section: fixed-size
+   square-ish cells that preserve each image's aspect ratio inside a 192px
+   box, minimal chrome (no info footer), tight spacing. */
+.gallery-grid.paheal-grid {
+    padding: 0.75rem;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    align-items: flex-start;
+}
+
+.gallery-grid.paheal-grid .gallery-item {
+    width: 192px;
+    height: auto;
+    aspect-ratio: auto;
+    flex: 0 0 auto;
+    background: transparent;
+    border: 0;
+    border-radius: 2px;
+    box-shadow: none;
+    overflow: hidden;
+    display: block;
+}
+
+.gallery-grid.paheal-grid .gallery-item img,
+.gallery-grid.paheal-grid .gallery-item video {
+    /* loadItemThumbnail writes inline width/height styles — beat them so
+       every thumb lands in the SAME fixed box (paheal uses a fixed
+       --thumb-height with letterboxing): deterministic card height means
+       zero reflow when images arrive or reflow happens. */
+    width: 192px !important;
+    height: 144px !important;
+    object-fit: contain;
+    background: #000;
+}
+
+/* Stable pre-load box: an item whose thumbnail hasn't loaded (or failed)
+   keeps the same fixed box as a loaded thumb, so the wall never reflows. */
+.gallery-grid.paheal-grid .thumb-placeholder,
+.gallery-grid.paheal-grid [data-error-placeholder="true"],
+.gallery-grid.paheal-grid [data-video-placeholder] {
+    height: 144px !important;
+    width: 192px !important;
+    background: var(--bg-elevated) !important;
+}
+
+/* Before any thumbnail element exists at all (chunker just rendered the
+   card), reserve the exact same box so first load doesn't shift the wall. */
+.gallery-grid.paheal-grid .gallery-item:not(:has(> img))::before {
+    content: '';
+    display: block;
+    width: 192px;
+    height: 144px;
+    background: var(--bg-elevated);
+}
+
+.gallery-grid.paheal-grid .gallery-item-info {
+    position: static;
+    background: none;
+    padding: 2px 0 0;
+    color: var(--text-muted);
+}
+
+.gallery-grid.paheal-grid .gallery-item-title {
+    font-size: 0.7rem;
+    font-weight: 400;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-shadow: none;
+}
+
+.gallery-grid.paheal-grid .gallery-item:hover {
+    outline: 2px solid var(--primary);
+}
+
 .gallery-item {
     background-color: var(--bg-surface);
     border-radius: var(--radius-lg);
@@ -743,10 +830,91 @@ body.dark-mode .top-header {
     text-shadow: 0 1px 3px rgba(0,0,0,0.5);
 }
 
+/* Ravenscans-style series card (manga + h-manga overview): portrait cover
+   on top, title and chapter line below the cover — not overlaid. */
+.gallery-item.series-card {
+    aspect-ratio: auto;
+    height: auto;
+}
+
+.gallery-item.series-card img,
+.gallery-item.series-card video,
+.gallery-item.series-card .thumb-placeholder {
+    aspect-ratio: 2 / 3;
+    height: auto !important;
+    object-fit: cover;
+}
+
+/* Reserve the 2:3 cover box before the thumbnail element exists so first
+   load doesn't shift the grid. */
+.gallery-item.series-card:not(:has(> img))::before {
+    content: '';
+    display: block;
+    width: 100%;
+    aspect-ratio: 2 / 3;
+    background: var(--bg-elevated);
+}
+
+.gallery-item.series-card .gallery-item-info {
+    position: static;
+    background: none;
+    padding: 0.5rem 0.25rem 0;
+    color: var(--text-main);
+}
+
+.gallery-item.series-card .gallery-item-title {
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--text-main);
+    text-shadow: none;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.series-chapter-line {
+    font-size: 0.75rem;
+    color: var(--primary);
+    margin-top: 2px;
+}
+
+/* Ravenscans .epxs-style chapter/page badge. Anchored to the card's top
+   right — over the cover in every card type (grid, series-card, book). */
+.cover-chapter-badge {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    background: var(--primary, #d32f2f);
+    color: #fff;
+    font-size: 0.7rem;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: 4px;
+    z-index: 2;
+    pointer-events: none;
+}
+
+/* Ravenscans card hover: title turns red + slight cover lift (their .bsx
+   hover turns the title red). */
+.gallery-item.series-card:hover .gallery-item-title {
+    color: var(--primary-hover);
+}
+
+.gallery-item.series-card img {
+    transition: transform 0.2s ease;
+}
+
+.gallery-item.series-card:hover img {
+    transform: scale(1.03);
+}
+
 /* Selected state for gallery */
 .gallery-item.selected {
     border: 3px solid var(--primary);
-    box-shadow: 0 0 0 4px rgba(99, 102, 241, 0.2);
+    box-shadow: 0 0 0 4px rgba(211, 47, 47, 0.2);
 }
 
 /* --- MANGA READER (MangaDex Style) --- */
@@ -765,7 +933,7 @@ body.dark-mode .top-header {
     position: absolute;
     left: 0;
     right: 0;
-    background-color: rgba(15, 17, 26, 0.9);
+    background-color: rgba(6, 6, 6, 0.92);
     backdrop-filter: blur(8px);
     -webkit-backdrop-filter: blur(8px);
     padding: 1rem 2rem;
@@ -990,7 +1158,7 @@ body.dark-mode .top-header {
     border-radius: var(--radius-lg);
     cursor: pointer;
     transition: opacity 0.3s ease, transform 0.3s ease, box-shadow 0.2s;
-    box-shadow: 0 4px 20px -2px rgba(99, 102, 241, 0.5);
+    box-shadow: 0 4px 20px -2px rgba(211, 47, 47, 0.5);
     z-index: 110; /* Above hit zones */
     align-items: center;
     justify-content: center;
@@ -1001,7 +1169,7 @@ body.dark-mode .top-header {
 .reader-next-btn:hover {
     transform: scale(1.05);
     filter: brightness(1.1);
-    box-shadow: 0 8px 25px -2px rgba(99, 102, 241, 0.6);
+    box-shadow: 0 8px 25px -2px rgba(211, 47, 47, 0.6);
 }
 
 .reader-next-btn:active {
@@ -1121,7 +1289,7 @@ body.dark-mode .top-header {
     letter-spacing: 0.05em;
 }
 .tag-management-table tr:hover {
-    background-color: rgba(99, 102, 241, 0.05);
+    background-color: rgba(211, 47, 47, 0.05);
 }
 
 .preview-img {
@@ -1311,6 +1479,20 @@ body.dark-mode .top-header {
     .sidebar.sidebar-drawer-open {
         transform: translateX(0);
         box-shadow: 0 0 24px rgba(0, 0, 0, 0.5);
+    }
+
+    /* The floating hamburger is the ONLY way to open the drawer on mobile
+       (the in-sidebar toggle is off-canvas with the drawer). Show it
+       whenever the drawer is closed; hide it while the drawer is open.
+       The desktop rule (.sidebar.collapsed ~ .main-content ...) doesn't
+       apply here because the mobile state deliberately uses
+       .sidebar-drawer-open, not .collapsed. */
+    .hamburger-floating {
+        display: flex;
+    }
+
+    .sidebar.sidebar-drawer-open ~ .main-content .hamburger-floating {
+        display: none;
     }
 
     /* Nav stacks vertically inside the drawer */
@@ -1541,6 +1723,13 @@ body.reader-open .sidebar {
        control surface there). */
     body.reader-open .hamburger-floating,
     body.immersive-mode .hamburger-floating {
+        display: none !important;
+    }
+
+    /* The bottom nav is likewise a gallery affordance: hidden while reading
+       or in immersive mode so the reader's own bars are the only controls. */
+    body.reader-open .bottom-nav,
+    body.immersive-mode .bottom-nav {
         display: none !important;
     }
 	
@@ -1785,12 +1974,12 @@ body.reader-open .sidebar {
 
 .splash-chapter-row:hover {
     border-color: var(--primary);
-    background-color: rgba(99, 102, 241, 0.08);
+    background-color: rgba(211, 47, 47, 0.08);
 }
 
 .splash-chapter-row.is-continue {
     border-color: var(--primary);
-    background-color: rgba(99, 102, 241, 0.12);
+    background-color: rgba(211, 47, 47, 0.12);
 }
 
 .chapter-label {
@@ -1832,3 +2021,105 @@ body.reader-open .sidebar {
         width: 100%;
     }
 }
+
+/* --- AUTH + SEARCH + TAG SUGGEST (Phases 1-2) --- */
+.user-menu { position: relative; display: none; }
+.user-dropdown { position: absolute; top: calc(100% + 4px); right: 0; background: var(--bg-secondary, #1c1c1e); border: 1px solid var(--border-color, #333); border-radius: 8px; padding: 0.75rem; display: flex; flex-direction: column; gap: 0.5rem; min-width: 160px; z-index: 1000; }
+.user-dropdown .user-name { font-weight: 600; font-size: 0.9rem; }
+
+.search-dropdown { position: absolute; top: calc(100% + 4px); left: 0; right: 0; background: var(--bg-secondary, #1c1c1e); border: 1px solid var(--border-color, #333); border-radius: 8px; max-height: 60vh; overflow-y: auto; z-index: 1000; display: none; box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+.search-hit { display: flex; align-items: center; gap: 0.6rem; width: 100%; padding: 0.5rem 0.75rem; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; font-size: 0.9rem; }
+.search-hit:hover, .search-hit.active { background: rgba(211, 47, 47, 0.15); }
+.search-hit-type { font-size: 0.7rem; text-transform: uppercase; color: var(--primary, #d32f2f); min-width: 48px; }
+.search-hit-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Paheal-style search-bar tag autocomplete dropdown */
+.autocomplete_completions {
+    position: absolute;
+    z-index: 1000;
+    border: 1px solid var(--border, #262626);
+    background: var(--bg-surface, #0d0d0d);
+    list-style: none;
+    white-space: nowrap;
+    overflow: hidden;
+    overflow-x: auto;
+    text-align: left;
+    margin: 0;
+    padding: 0.15rem 0;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    max-height: 60vh;
+    overflow-y: auto;
+}
+
+.autocomplete_completions li {
+    padding: 0.15em 0.75em;
+    cursor: pointer;
+    font-size: 0.9rem;
+    color: var(--text-main, #d4d4d4);
+}
+
+.autocomplete_completions li.selected {
+    background: rgba(211, 47, 47, 0.25);
+    outline: none;
+}
+
+.tag-suggest-dropdown { position: absolute; top: calc(100% + 4px); left: 0; right: 0; background: var(--bg-secondary, #1c1c1e); border: 1px solid var(--border-color, #333); border-radius: 8px; max-height: 40vh; overflow-y: auto; z-index: 1000; display: none; box-shadow: 0 8px 24px rgba(0,0,0,.3); }
+.tag-suggest-item { display: block; width: 100%; padding: 0.45rem 0.75rem; border: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; font-size: 0.85rem; }
+.tag-suggest-item:hover { background: rgba(211, 47, 47, 0.15); }
+
+/* --- PHASE 3: SECTION LAYOUT (ravenscans-style desktop, masonry) --- */
+.section-layout { display: flex; flex-direction: column; flex: 1; min-width: 0; }
+
+@media (min-width: 1024px) {
+    .section-layout.has-rail { display: grid; grid-template-columns: 1fr 280px; gap: 1rem; align-items: start; }
+    .favorites-rail { position: sticky; top: 0; max-height: calc(100vh - 4rem); overflow-y: auto; display: none; background: var(--bg-elevated, #1c1c1e); border: 1px solid var(--border-color, #2a2a2c); border-radius: 12px; padding: 0.75rem; }
+    .section-layout.has-rail .favorites-rail { display: block; }
+    .favorites-rail-title { margin: 0 0 0.75rem; font-size: 0.95rem; }
+    .favorites-rail-list { display: flex; flex-direction: column; gap: 0.35rem; }
+    .favorites-rail-item { display: flex; flex-direction: column; align-items: flex-start; gap: 0.15rem; padding: 0.45rem 0.6rem; border: 0; border-radius: 8px; background: transparent; color: inherit; cursor: pointer; text-align: left; font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .favorites-rail-item:hover { background: rgba(211, 47, 47, 0.15); }
+    .favorites-rail-hint { font-size: 0.72rem; color: var(--primary, #d32f2f); }
+    .favorites-empty { font-size: 0.8rem; opacity: 0.6; }
+}
+
+/* Paheal-style dense masonry for images + h-manga book grids. Only container
+   CSS — the virtualized chunked renderer markup is untouched. */
+.gallery-masonry { columns: 4 180px; column-gap: 0.5rem; }
+.gallery-masonry .gallery-item { break-inside: avoid; margin-bottom: 0.5rem; }
+@supports (grid-template-rows: masonry) {
+    .gallery-masonry { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); grid-template-rows: masonry; }
+}
+
+/* Mobile bottom navigation bar (Phase 3): 44px + safe-area inset for
+   section switching; replaces the floating hamburger in sections. */
+.bottom-nav { display: none; position: fixed; bottom: 0; left: 0; right: 0; height: calc(44px + env(safe-area-inset-bottom)); padding-bottom: env(safe-area-inset-bottom); background: var(--bg-elevated, #1c1c1e); border-top: 1px solid var(--border-color, #2a2a2c); z-index: 500; }
+.bottom-nav .bottom-nav-inner { display: flex; height: 44px; }
+.bottom-nav button { flex: 1; border: 0; background: transparent; color: inherit; font-size: 0.72rem; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; cursor: pointer; }
+.bottom-nav button.active { color: var(--primary, #d32f2f); }
+
+@media (max-width: 767px) {
+    body.nav-bottom .hamburger-floating { display: none !important; }
+    body.nav-bottom .main-content { padding-bottom: calc(44px + env(safe-area-inset-bottom)); }
+    body.nav-bottom .bottom-nav { display: block; }
+}
+
+/* H-Manga overview view-mode segmented toggle (Artists | Recent Books) */
+.hmanga-view-toggle { display: flex; gap: 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+.hmanga-view-btn { flex: 1; padding: 0.45rem 0.5rem; border: 0; background: transparent; color: var(--text-muted); font-size: 0.8rem; cursor: pointer; }
+.hmanga-view-btn.active { background: var(--primary); color: #fff; font-weight: 600; }
+
+/* Favorites rail entries: artist vs book prefix glyphs */
+.favorites-rail-item { position: relative; }
+
+/* Splash chapter rows: read-state indicators */
+.splash-chapter-row.is-read .chapter-label { color: var(--text-muted); }
+.splash-chapter-row.is-read .chapter-read-check { color: var(--primary); font-weight: 700; margin-left: 4px; }
+
+/* Bottom-nav Menu button: opens the mobile sidebar drawer */
+.bottom-nav #bottom-nav-menu { border-left: 1px solid var(--border-color, #2a2a2c); font-size: 0.9rem; }
+.bottom-nav #bottom-nav-menu span { font-size: 0.62rem; }
+
+/* Section load failure state (mobile weak-connection recovery) */
+.section-load-error { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.75rem; padding: 3rem 1rem; color: var(--text-muted); text-align: center; }
+.section-load-error .retry-load-btn { padding: 0.5rem 1.25rem; }

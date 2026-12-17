@@ -39,7 +39,9 @@ export class SeriesSplash {
 
         this.container.style.display = 'flex';
         this.container.setAttribute('aria-hidden', 'false');
-        document.getElementById('gallery-container').style.display = 'none';
+        // Hide the whole gallery surface (Phase-3 wrapper + favorites rail).
+        const sectionLayout = document.getElementById('section-layout');
+        if (sectionLayout) sectionLayout.style.display = 'none';
         document.getElementById('manga-view-container').style.display = 'none';
         document.getElementById('gallery-breadcrumbs').style.display = 'none';
 
@@ -106,7 +108,7 @@ export class SeriesSplash {
             '<div class="splash-loading">Loading chapters...</div>';
     }
 
-    render(info) {
+    async render(info) {
         const titleEl = this.container.querySelector('#splash-title');
         const metaEl = this.container.querySelector('#splash-meta');
         const descEl = this.container.querySelector('#splash-description');
@@ -212,6 +214,14 @@ export class SeriesSplash {
         // Newest first: iterate from the last chapter down to the first so the
         // most recent chapter appears at the top of the list. The original index
         // is preserved for the reader (progress lookup uses the original index).
+        // Read-state: fetch every progress record for this series so rows can
+        // show which chapters are already read (the reported gap — the latest
+        // chapter's read state was invisible in the splash list).
+        let readRecords = new Map();
+        try {
+            const records = await progressStore.getBySeries(this.currentSeries.name, galleryState.section);
+            readRecords = new Map(records.map(r => [r.chapterIndex, r]));
+        } catch { /* indicators are best-effort */ }
         for (let i = chapters.length - 1; i >= 0; i--) {
             const chapter = chapters[i];
             const idx = i;
@@ -222,10 +232,13 @@ export class SeriesSplash {
                 : escapeHtml(chapter.name);
             const row = document.createElement('button');
             row.className = 'splash-chapter-row';
+            if (readRecords.get(idx)?.isComplete) {
+                row.classList.add('is-read');
+            }
             if (this.currentProgress && this.currentProgress.chapterIndex === idx) {
                 row.classList.add('is-continue');
             }
-            row.innerHTML = `<span class="chapter-label">${label}</span><span class="chapter-pages">${chapter.images?.length || 0} pages</span>`;
+            row.innerHTML = `<span class="chapter-label">${label}${readRecords.get(idx)?.isComplete ? ' <span class="chapter-read-check">✓</span>' : ''}</span><span class="chapter-pages">${chapter.images?.length || 0} pages</span>`;
             row.addEventListener('click', () => this.openChapter(idx));
             fragment.appendChild(row);
         }
@@ -252,7 +265,10 @@ export class SeriesSplash {
         this.abortController?.abort();
         this.container.style.display = 'none';
         this.container.setAttribute('aria-hidden', 'true');
-        document.getElementById('gallery-container').style.display = 'grid';
+        // Un-hide the gallery wrapper; the gallery render() sets the inner
+        // container's display per section.
+        const sectionLayout = document.getElementById('section-layout');
+        if (sectionLayout) sectionLayout.style.display = '';
 
         const sidebar = document.getElementById('sidebar');
         if (sidebar) sidebar.classList.remove('collapsed');

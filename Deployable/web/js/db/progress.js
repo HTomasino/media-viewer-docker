@@ -118,7 +118,15 @@ export const progressStore = {
                     lastViewedAt: patch.lastViewedAt,
                 });
             };
-            tx.oncomplete = () => resolve();
+            tx.oncomplete = () => {
+                // Phase 4: notify listeners (galleryState's in-memory read
+                // state cache) that this record just committed, so badges
+                // re-render synchronously from fresh data.
+                window.dispatchEvent(new CustomEvent('idb:changed', {
+                    detail: { seriesName, chapterIndex },
+                }));
+                resolve();
+            };
             tx.onerror = () => reject(tx.error);
         });
     },

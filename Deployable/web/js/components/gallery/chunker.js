@@ -20,6 +20,10 @@ export class VirtualizedChunker {
         this.onItemEnterViewport = options.onItemEnterViewport || null;
         this.onItemLeaveViewport = options.onItemLeaveViewport || null;
         this.onSentinelVisible = options.onSentinelVisible || (() => {});
+        // Called when the sentinel is visible but every loaded item has been
+        // rendered - in server-paginated mode the app uses this to fetch the
+        // next page. No-op default keeps legacy behavior unchanged.
+        this.onItemsExhausted = options.onItemsExhausted || null;
         this.isLoadingChunk = false;
 
         // Observers are created once for the chunker's lifetime. init() used
@@ -39,7 +43,12 @@ export class VirtualizedChunker {
         this.paginationObserver = new IntersectionObserver((entries) => {
             const entry = entries[0];
             if (entry.isIntersecting && !this.isLoadingChunk) {
-                if (this.renderedCount >= this.items.length) return;
+                if (this.renderedCount >= this.items.length) {
+                    // Nothing left to render locally - ask the app whether
+                    // the server can produce more.
+                    if (this.onItemsExhausted) this.onItemsExhausted();
+                    return;
+                }
 
                 // Set the re-entrance guard SYNCHRONOUSLY, before scheduling the
                 // rAF. Previously this was set inside the rAF callback, so a
@@ -81,6 +90,31 @@ export class VirtualizedChunker {
         this.items = items;
         this.currentPage = 0;
         this.renderedCount = 0;
+    }
+
+    /**
+     * Extend the item list with newly loaded items (server pagination)
+     * without resetting the rendered cursor. When the list was exhausted the
+     * sentinel had been removed - re-add it so scrolling can continue into
+     * the fresh items. The caller follows up with renderChunk() to paint the
+     * next chunk.
+     */
+    appendItems(newItems) {
+        if (!newItems || !newItems.length) return;
+        const wasExhausted = this.renderedCount >= this.items.length;
+        this.items = this.items.concat(newItems);
+        if (wasExhausted && this.renderedCount < this.items.length) {
+            const existing = document.getElementById('scroll-sentinel');
+            if (existing) {
+                this.paginationObserver.unobserve(existing);
+                existing.remove();
+            }
+            const sentinel = document.createElement('div');
+            sentinel.id = 'scroll-sentinel';
+            sentinel.style.cssText = 'height: 100px; width: 100%;';
+            this.container.appendChild(sentinel);
+            this.paginationObserver.observe(sentinel);
+        }
     }
 
     renderChunk() {
