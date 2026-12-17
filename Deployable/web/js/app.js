@@ -81,6 +81,10 @@ class MediaViewerApp {
         this.gallery = new Gallery(document.getElementById('gallery-container'));
         this.reader = new MangaReader(document.getElementById('manga-view-container'));
         this.modal = new MediaModal();
+        // Server-paginated tail bridge: the modal holds a snapshot of the
+        // gallery items taken at open(), so navigating past the last loaded
+        // file requires pulling the next server page through the app.
+        this.modal.loadMorePages = () => this._loadNextServerPage();
         this.splash = new SeriesSplash(document.getElementById('series-splash-container'));
 
         this._registerRoutes();

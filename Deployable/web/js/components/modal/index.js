@@ -508,7 +508,26 @@ export class MediaModal {
         input.addEventListener('blur', () => setTimeout(hide, 150));
     }
 
-    next() {
+    async next() {
+        // Server-paginated tail: `currentFiles` is the snapshot handed to
+        // open(), while `galleryState.displayedItems` is the live (growing)
+        // list. At the end of the snapshot, ask the app to fetch the next
+        // server page and re-aim at the live list so navigation can continue
+        // past the last file that was loaded.
+        if (this.currentFiles.length > 0 &&
+            this.currentIndex >= this.currentFiles.length - 1 &&
+            galleryState.serverPaginated && galleryState.hasMoreServer() &&
+            this.loadMorePages) {
+            const loaded = await this.loadMorePages();
+            const live = galleryState.displayedItems;
+            const liveIndex = loaded
+                ? live.findIndex((f) => f.path === this.currentFile.path)
+                : -1;
+            if (liveIndex >= 0) {
+                this.currentFiles = live;
+                this.currentIndex = liveIndex;
+            }
+        }
         if (this.currentIndex < this.currentFiles.length - 1) {
             this.cleanupOldCache(); // Clean up old cached images before navigating
             const nextFile = this.currentFiles[this.currentIndex + 1];

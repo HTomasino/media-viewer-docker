@@ -146,8 +146,15 @@ export class VirtualizedChunker {
         this.container.appendChild(fragment);
         this.renderedCount += count;
 
-        // Add new sentinel
-        if (endIndex < this.items.length) {
+        // Add new sentinel. In server-paginated mode items.length always
+        // equals exactly what the server has already sent (one page == one
+        // chunk), so `endIndex < this.items.length` never holds and the
+        // observer would have nothing to watch — scrolling to the bottom
+        // could never fire onItemsExhausted and the gallery would freeze at
+        // the first page. Keep a sentinel whenever an exhaustion hook exists;
+        // the app's hasMoreServer()/in-flight-promise guards make the
+        // already-at-total case a cheap no-op.
+        if (endIndex < this.items.length || this.onItemsExhausted) {
             const sentinel = document.createElement('div');
             sentinel.id = 'scroll-sentinel';
             sentinel.style.cssText = 'height: 100px; width: 100%;';

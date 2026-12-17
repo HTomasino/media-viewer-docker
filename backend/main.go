@@ -3807,6 +3807,74 @@ func convertToWebP(inputPath, outputPath string) error {
 	return nil
 }
 
+// ffmpegThumbFromUndecodable transcodes an image that Go's imaging stack
+// could not decode (odd JPEG subsampling, unknown-but-ffmpegs-decodable
+// formats) straight to a thumbnail. Output format is inferred by ffmpeg
+// from outputPath's extension, so the caller MUST pass a real cache path
+// (.webp/.jpg), never a ".ph" placeholder path. Scales down to the given
+// max dimensions without upscaling. Stderr is truncated because a banner
+// dump per corrupt file spams the log.
+func ffmpegThumbFromUndecodable(inputPath, outputPath string, maxWidth, maxHeight int) error {
+	if !ffmpegAvailable {
+		return fmt.Errorf("ffmpeg not available")
+	}
+
+	var args []string
+	if maxWidth > 0 || maxHeight > 0 {
+		w, h := "-1", "-1"
+		if maxWidth > 0 {
+			w = strconv.Itoa(maxWidth)
+		}
+		if maxHeight > 0 {
+			h = strconv.Itoa(maxHeight)
+		}
+		// force_original_aspect_ratio=decrease: never upscales beyond the
+		// source, keeps the aspect ratio for whichever dim was left "-1".
+		args = append(args, "-vf",
+			fmt.Sprintf("scale=%s:%s:force_original_aspect_ratio=decrease", w, h))
+	}
+
+	cmdArgs := append([]string{
+		"-i", inputPath,
+		"-y",             // Overwrite output
+		"-nostdin",       // No stdin interaction
+		"-frames:v", "1", // Still image: one frame
+		"-an",            // No audio
+	}, args...)
+	cmdArgs = append(cmdArgs,
+		"-c:v", "libwebp", // Use libwebp encoder explicitly
+		"-lossless", "0",          // Lossy mode for smaller files
+		"-compression_level", "4", // Good quality/speed tradeoff (0-6)
+		"-q:v", "80",              // Quality factor (0-100, higher = better)
+		outputPath)
+	cmd := exec.Command("ffmpeg", cmdArgs...)
+
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		// ffmpeg -y creates the output file before it fails; a 0-byte
+		// leftover would poison CheckCache into "serving" an empty thumb.
+		os.Remove(outputPath)
+		tail := strings.TrimSpace(stderr.String())
+		if len(tail) > 300 {
+			tail = tail[len(tail)-300:]
+		}
+		return fmt.Errorf("ffmpeg thumbnail failed: %w, stderr: %s", err, tail)
+	}
+
+	info, err := os.Stat(outputPath)
+	if err != nil {
+		return fmt.Errorf("ffmpeg thumbnail output missing: %w", err)
+	}
+	if info.Size() == 0 {
+		os.Remove(outputPath)
+		return fmt.Errorf("ffmpeg produced empty thumbnail output")
+	}
+
+	return nil
+}
+
 // ============================================================
 // Thumbnail Pool (Async Generation)
 // ============================================================
@@ -4021,8 +4089,12 @@ func (tp *ThumbnailPool) Stop() {
 // writePlaceholderThumb writes a small gray "broken image" thumbnail into
 // the thumbnail cache for an undecodable source. CheckCache then hits for
 // this path, so undecodable images stop churning generation retries and the
-// UI shows a stable placeholder. Returns the actual written path (the
-// encoder may fall back to JPEG, mirroring normal generation).
+// UI shows a stable placeholder. Saved directly as JPEG: the ".ph"
+// placeholder path is not a format ffmpeg can infer an output muxer from
+// ("Unable to choose an output format ... .webp.ph" — every attempt was a
+// guaranteed ffmpeg failure + banner dump), and a flat 240x320 tile gains
+// nothing from a WebP transcode anyway. Gin's c.File content-sniffing
+// serves the JPEG bytes correctly despite the .ph extension.
 func (tp *ThumbnailPool) writePlaceholderThumb(cachePath string) (string, error) {
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0750); err != nil {
 		return "", err
@@ -4038,7 +4110,20 @@ func (tp *ThumbnailPool) writePlaceholderThumb(cachePath string) (string, error)
 		x := i * 240 / 320
 		ph.Set(x, i, color.NRGBA{R: 211, G: 47, B: 47, A: 255})
 	}
-	return resizeAndSaveAsWebP(ph, cachePath, 80)
+	// Encode JPEG EXPLICITLY: the ".ph" extension has no format imaging.Save
+	// recognizes, so going through it silently failed every placeholder write
+	// ("unknown image format") — undecodable sources never got their
+	// placeholder and churned retries forever.
+	f, err := os.Create(cachePath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if err := jpeg.Encode(f, ph, &jpeg.Options{Quality: 80}); err != nil {
+		os.Remove(cachePath)
+		return "", fmt.Errorf("failed to save placeholder thumbnail: %w", err)
+	}
+	return cachePath, nil
 }
 
 // GetCachePath returns the cache path for a thumbnail or responsive image.
@@ -4078,9 +4163,10 @@ func (tp *ThumbnailPool) placeholderCachePath(relPath string) string {
 
 // isPlaceholderCached reports whether a broken-image placeholder exists for
 // this source (and no real thumb does — callers check the real path first).
+// A 0-byte file (crash mid-write) does not count.
 func (tp *ThumbnailPool) isPlaceholderCached(relPath string) bool {
-	_, err := os.Stat(tp.placeholderCachePath(relPath))
-	return err == nil
+	info, err := os.Stat(tp.placeholderCachePath(relPath))
+	return err == nil && info.Size() > 0
 }
 
 // CheckCache checks if a cached responsive image exists for the exact requested bucket.
@@ -4090,22 +4176,24 @@ func (tp *ThumbnailPool) isPlaceholderCached(relPath string) bool {
 // Content-Length discrepancies between HEAD and GET responses.
 func (tp *ThumbnailPool) CheckCache(relPath string, bucket int) (string, int, bool) {
 	if bucket == 0 {
-		// Thumbnail tier â€” check WebP path first (current), then alternative paths
+		// Thumbnail tier — check WebP path first (current), then alternative
+		// paths. A 0-byte file (ffmpeg's -y leaves one when it fails) is a
+		// MISS, not a hit: serving an empty thumbnail poisons the cache.
 		cachePath := tp.GetCachePath(relPath, 0)
-		if _, err := os.Stat(cachePath); err == nil {
+		if info, err := os.Stat(cachePath); err == nil && info.Size() > 0 {
 			tp.cacheHits.Add(1)
 			return cachePath, 0, true
 		}
 		// Fallback: check legacy JPEG thumbnail (before WebP migration)
 		legacyPath := strings.TrimSuffix(cachePath, ".webp") + ".jpg"
-		if _, err := os.Stat(legacyPath); err == nil {
+		if info, err := os.Stat(legacyPath); err == nil && info.Size() > 0 {
 			tp.cacheHits.Add(1)
 			return legacyPath, 0, true
 		}
 	} else {
-		// Responsive tier â€” only exact match, no fallbacks
+		// Responsive tier — only exact match, no fallbacks
 		cachePath := tp.GetCachePath(relPath, bucket)
-		if _, err := os.Stat(cachePath); err == nil {
+		if info, err := os.Stat(cachePath); err == nil && info.Size() > 0 {
 			tp.cacheHits.Add(1)
 			return cachePath, bucket, true
 		}
@@ -4606,6 +4694,33 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 	if isImage {
 		src, err := imaging.Open(originalPath)
 		if err != nil {
+			// Go's imaging stack can't decode this file (odd JPEG chroma
+			// subsampling it rejects, a format it doesn't know) but ffmpeg
+			// usually can — try transcoding the real thumbnail straight to
+			// the cache path BEFORE surrendering to a broken-image
+			// placeholder. Success also clears any stale ".ph" sidecar so
+			// the request path stops re-queueing this source.
+			fw, fh := cfg.ThumbMaxWidth, cfg.ThumbMaxHeight
+			if job.Bucket > 0 {
+				fw, fh = job.Bucket, job.Bucket
+			}
+			if job.Width > 0 || job.Height > 0 {
+				fw, fh = job.Width, job.Height
+			}
+			if ffmpegAvailable {
+				if tErr := ffmpegThumbFromUndecodable(originalPath, cachePath, fw, fh); tErr == nil {
+					if info, statErr := os.Stat(cachePath); statErr == nil {
+						log.Printf("[THUMB] Go decode failed (%v); ffmpeg rescued thumbnail: %s", err, job.OriginalPath)
+						os.Remove(tp.placeholderCachePath(job.OriginalPath))
+						return cachePath, info.Size(), nil
+					}
+					// ffmpeg exited 0 but left nothing usable — clean the
+					// partial file and fall through to the placeholder.
+					os.Remove(cachePath)
+				} else {
+					log.Printf("[THUMB] ffmpeg rescue failed for %s: %v", job.OriginalPath, tErr)
+				}
+			}
 			// Undecodable image (corrupt, truncated, zero-byte, or an
 			// unsupported-but-indexed format). Write the broken-image
 			// placeholder to a DISTINCT placeholder cache path (".ph" infix):
@@ -4747,12 +4862,26 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 		// pointer panics the worker, killing every queued thumbnail job
 		// behind it (reported: "some thumbnails for series and books are
 		// failing to generate" + endless 202s until restart).
-		log.Printf("[THUMB] No generation path for %s — caching placeholder", job.OriginalPath)
-		actualPath, phErr := tp.writePlaceholderThumb(tp.placeholderCachePath(job.OriginalPath))
-		if phErr != nil {
-			return "", 0, fmt.Errorf("no generation path for %s: %w", job.OriginalPath, phErr)
+		// Try ffmpeg first — it can rasterize formats Go has no decoder
+		// for (tif, heic, ...) — and only placeholder if that fails too.
+		tfw, tfh := cfg.ThumbMaxWidth, cfg.ThumbMaxHeight
+		if job.Bucket > 0 {
+			tfw, tfh = job.Bucket, job.Bucket
 		}
-		cachePath = actualPath
+		if job.Width > 0 || job.Height > 0 {
+			tfw, tfh = job.Width, job.Height
+		}
+		if ffmpegAvailable && ffmpegThumbFromUndecodable(originalPath, cachePath, tfw, tfh) == nil {
+			log.Printf("[THUMB] No Go decode path for %s; ffmpeg rescued thumbnail", job.OriginalPath)
+			os.Remove(tp.placeholderCachePath(job.OriginalPath))
+		} else {
+			log.Printf("[THUMB] No generation path for %s — caching placeholder", job.OriginalPath)
+			actualPath, phErr := tp.writePlaceholderThumb(tp.placeholderCachePath(job.OriginalPath))
+			if phErr != nil {
+				return "", 0, fmt.Errorf("no generation path for %s: %w", job.OriginalPath, phErr)
+			}
+			cachePath = actualPath
+		}
 	}
 
 	// A successful generation supersedes any cached broken-image placeholder
