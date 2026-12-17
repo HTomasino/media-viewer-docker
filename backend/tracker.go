@@ -43,12 +43,21 @@ func NewNotificationTracker(filePath string) *NotificationTracker {
 // SetFilePath changes the persistence path. If the path changed, the tracker
 // reloads the set from the new location so notifications are not re-sent for
 // chapters already pushed by a previous install.
+//
+// L14: the path is written under t.mu — Save reads t.filePath under that same
+// lock, so an unlocked write here was a data race on every notifier config
+// change.
 func (t *NotificationTracker) SetFilePath(filePath string) {
-	if filePath == "" || filePath == t.filePath {
+	if filePath == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if filePath == t.filePath {
 		return
 	}
 	t.filePath = filePath
-	t.Load()
+	t.loadLocked()
 }
 
 // notifiedKey builds a stable key for a chapter: "section|series|chapter"
@@ -73,7 +82,12 @@ func notifiedArchiveKey(section, artist, archive string) string {
 func (t *NotificationTracker) Load() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.loadLocked()
+}
 
+// loadLocked is the unlocked inner half of Load. Caller MUST hold t.mu and
+// have t.filePath pointing at the file to read.
+func (t *NotificationTracker) loadLocked() {
 	data, err := os.ReadFile(t.filePath)
 	if err != nil {
 		if !os.IsNotExist(err) {

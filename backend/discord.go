@@ -32,13 +32,17 @@ type rateLimitBucket struct {
 // DiscordNotifier pushes new manga chapter notifications to a Discord user DM
 // using a bot token. It is lazy-starting: Start() runs on first send or toggle.
 type DiscordNotifier struct {
-	config      DiscordConfig
+	// stateMu guards config and channelID (M7): UpdateConfig writes them from
+	// the admin API while notification goroutines read them.
+	stateMu  sync.RWMutex
+	config   DiscordConfig
+	channelID string
+
 	client      *http.Client
 	tracker     *NotificationTracker
 	cooldown    sync.Map
 	rateBuckets map[string]*rateLimitBucket
 	rateMu      sync.Mutex
-	channelID   string
 	ready       uint32
 	// startMu guards lazy initialization so concurrent NotifyBatch calls don't
 	// both attempt to validate the token and create a DM channel.
@@ -46,6 +50,26 @@ type DiscordNotifier struct {
 	// sendMu serializes all Discord HTTP requests per notifier so the bucket
 	// tracking logic doesn't race with itself.
 	sendMu sync.Mutex
+}
+
+// discordState is an immutable snapshot of the notifier's mutable fields so a
+// notification can't observe a half-applied config update (M7).
+type discordState struct {
+	config    DiscordConfig
+	channelID string
+}
+
+func (n *DiscordNotifier) loadState() discordState {
+	n.stateMu.RLock()
+	defer n.stateMu.RUnlock()
+	return discordState{config: n.config, channelID: n.channelID}
+}
+
+func (n *DiscordNotifier) storeState(st discordState) {
+	n.stateMu.Lock()
+	n.config = st.config
+	n.channelID = st.channelID
+	n.stateMu.Unlock()
 }
 
 // NewDiscordNotifier creates a notifier. It does not perform network calls.
@@ -60,7 +84,7 @@ func NewDiscordNotifier(cfg DiscordConfig, tracker *NotificationTracker) *Discor
 
 // IsEnabled reports whether Discord notifications are enabled in config.
 func (n *DiscordNotifier) IsEnabled() bool {
-	return n.config.Enabled
+	return n.loadState().config.Enabled
 }
 
 // isReady reports whether Start() has validated the token and cached a DM channel.
@@ -76,7 +100,8 @@ func (n *DiscordNotifier) Start() error {
 	if n.isReady() {
 		return nil
 	}
-	if !n.config.Enabled || n.config.BotToken == "" {
+	st := n.loadState() // M7
+	if !st.config.Enabled || st.config.BotToken == "" {
 		return fmt.Errorf("discord not configured")
 	}
 
@@ -90,14 +115,16 @@ func (n *DiscordNotifier) Start() error {
 	log.Printf("[DISCORD] Token validated (bot user %s)", me.ID)
 
 	// Resolve or create the DM channel for the recipient.
-	if n.config.RecipientID == "" {
+	if st.config.RecipientID == "" {
 		return fmt.Errorf("recipient_id not configured")
 	}
-	channel, err := n.createDMChannel(n.config.RecipientID)
+	channel, err := n.createDMChannel(st.config.RecipientID)
 	if err != nil {
 		return fmt.Errorf("failed to resolve DM channel: %w", err)
 	}
-	n.channelID = channel
+	// Publish the channel atomically with the config it was derived from (M7).
+	st.channelID = channel
+	n.storeState(st)
 	atomic.StoreUint32(&n.ready, 1)
 	log.Printf("[DISCORD] DM channel cached: %s", channel)
 	return nil
@@ -110,11 +137,20 @@ func (n *DiscordNotifier) Stop() {
 
 // UpdateConfig updates the config and clears ready state if the recipient changed.
 func (n *DiscordNotifier) UpdateConfig(cfg DiscordConfig) {
-	recipientChanged := cfg.RecipientID != "" && cfg.RecipientID != n.config.RecipientID
-	n.config = cfg
+	// M7: publish the whole state under stateMu.
+	// L15: also invalidate when the recipient was CLEARED (or changed to an
+	// empty value) — the old condition only fired for a non-empty new ID, so
+	// clearing recipient_id left `ready` set and the cached channelID intact,
+	// and messages kept going to the old DM.
+	st := n.loadState()
+	recipientChanged := cfg.RecipientID != st.config.RecipientID
+	newChannel := st.channelID
+	if recipientChanged {
+		newChannel = ""
+	}
+	n.storeState(discordState{config: cfg, channelID: newChannel})
 	if recipientChanged {
 		atomic.StoreUint32(&n.ready, 0)
-		n.channelID = ""
 	}
 }
 
@@ -128,14 +164,15 @@ func (n *DiscordNotifier) NotifyBatch(series, section string, chapters []string)
 			return false
 		}
 	}
-	if !n.config.Enabled || n.config.BotToken == "" {
-		log.Printf("[DISCORD] NotifyBatch skipped: enabled=%v, token=%v", n.config.Enabled, n.config.BotToken != "")
+	st := n.loadState() // M7: one snapshot per notification
+	if !st.config.Enabled || st.config.BotToken == "" {
+		log.Printf("[DISCORD] NotifyBatch skipped: enabled=%v, token=%v", st.config.Enabled, st.config.BotToken != "")
 		return false
 	}
 
 	key := fmt.Sprintf("%s|%s", section, series)
-	cooldownDur := time.Duration(n.config.CooldownSec) * time.Second
-	if n.config.CooldownSec == 0 {
+	cooldownDur := time.Duration(st.config.CooldownSec) * time.Second
+	if st.config.CooldownSec == 0 {
 		cooldownDur = 3600 * time.Second
 	}
 	if last, ok := n.cooldown.Load(key); ok {
@@ -169,8 +206,9 @@ func (n *DiscordNotifier) NotifyArchiveBatch(artist, section string, archives []
 			return false
 		}
 	}
-	if !n.config.Enabled || n.config.BotToken == "" {
-		log.Printf("[DISCORD] NotifyArchiveBatch skipped: enabled=%v, token=%v", n.config.Enabled, n.config.BotToken != "")
+	st := n.loadState() // M7: one snapshot per notification
+	if !st.config.Enabled || st.config.BotToken == "" {
+		log.Printf("[DISCORD] NotifyArchiveBatch skipped: enabled=%v, token=%v", st.config.Enabled, st.config.BotToken != "")
 		return false
 	}
 	if len(archives) == 0 {
@@ -178,8 +216,8 @@ func (n *DiscordNotifier) NotifyArchiveBatch(artist, section string, archives []
 	}
 
 	key := fmt.Sprintf("%s|archive|%s", section, artist)
-	cooldownDur := time.Duration(n.config.CooldownSec) * time.Second
-	if n.config.CooldownSec == 0 {
+	cooldownDur := time.Duration(st.config.CooldownSec) * time.Second
+	if st.config.CooldownSec == 0 {
 		cooldownDur = 3600 * time.Second
 	}
 	if last, ok := n.cooldown.Load(key); ok {
@@ -203,7 +241,7 @@ func (n *DiscordNotifier) NotifyArchiveBatch(artist, section string, archives []
 
 // SendTest sends a one-off test DM to verify the configuration.
 func (n *DiscordNotifier) SendTest() error {
-	if !n.config.Enabled {
+	if !n.loadState().config.Enabled { // M7
 		return fmt.Errorf("discord not enabled")
 	}
 	if err := n.Start(); err != nil {
@@ -249,7 +287,12 @@ func (n *DiscordNotifier) sendMessage(series, section string, chapters []string)
 		},
 	}
 	payload := map[string]interface{}{"embeds": []interface{}{embed}}
-	return n.discordRequest("POST", "/channels/"+n.channelID+"/messages", payload, nil)
+	// M7: read the channel from a snapshot; never send to a stale/torn channel ID.
+	st := n.loadState()
+	if st.channelID == "" {
+		return fmt.Errorf("discord DM channel not resolved")
+	}
+	return n.discordRequest("POST", "/channels/"+st.channelID+"/messages", payload, nil)
 }
 
 // sendArchiveMessage builds and sends a Discord embed for newly-detected
@@ -280,7 +323,12 @@ func (n *DiscordNotifier) sendArchiveMessage(artist, section string, archives []
 		},
 	}
 	payload := map[string]interface{}{"embeds": []interface{}{embed}}
-	return n.discordRequest("POST", "/channels/"+n.channelID+"/messages", payload, nil)
+	// M7: read the channel from a snapshot; never send to a stale/torn channel ID.
+	st := n.loadState()
+	if st.channelID == "" {
+		return fmt.Errorf("discord DM channel not resolved")
+	}
+	return n.discordRequest("POST", "/channels/"+st.channelID+"/messages", payload, nil)
 }
 
 // sendRawMessage sends a plain text message to the cached DM channel.
@@ -288,7 +336,12 @@ func (n *DiscordNotifier) sendRawMessage(title, message string) error {
 	payload := map[string]interface{}{
 		"content": fmt.Sprintf("**%s**\n%s", title, message),
 	}
-	return n.discordRequest("POST", "/channels/"+n.channelID+"/messages", payload, nil)
+	// M7: read the channel from a snapshot; never send to a stale/torn channel ID.
+	st := n.loadState()
+	if st.channelID == "" {
+		return fmt.Errorf("discord DM channel not resolved")
+	}
+	return n.discordRequest("POST", "/channels/"+st.channelID+"/messages", payload, nil)
 }
 
 // discordRequest executes a single Discord API request, honoring rate limits.
@@ -307,6 +360,10 @@ func (n *DiscordNotifier) discordRequest(method, path string, body interface{}, 
 		}
 	}
 
+	// M7: read the token once so the first attempt and the 429 retry use the
+	// same credentials rather than racing an admin config write.
+	botToken := n.loadState().config.BotToken
+
 	makeReq := func() (*http.Request, error) {
 		var bodyReader io.Reader
 		if len(bodyData) > 0 {
@@ -316,7 +373,7 @@ func (n *DiscordNotifier) discordRequest(method, path string, body interface{}, 
 		if err != nil {
 			return nil, err
 		}
-		req.Header.Set("Authorization", "Bot "+n.config.BotToken)
+		req.Header.Set("Authorization", "Bot "+botToken)
 		if len(bodyData) > 0 {
 			req.Header.Set("Content-Type", "application/json")
 		}

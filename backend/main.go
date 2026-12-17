@@ -287,7 +287,11 @@ func saveConfig() error {
 	if err != nil {
 		return fmt.Errorf("marshal config: %w", err)
 	}
-	tmpPath := configFilePath + ".tmp"
+	// L1: unique scratch name. The write happens after configMu is released, so
+	// two concurrent savers used to share "<config>.tmp" and could interleave —
+	// the loser's rename then published the winner's bytes, or a half-written
+	// temp file was renamed by the other goroutine.
+	tmpPath := cacheTempPath(configFilePath)
 	if err := os.WriteFile(tmpPath, jsonData, 0644); err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
@@ -769,9 +773,21 @@ func archiveIndex(cfg *Config, section string) error {
 		return fmt.Errorf("create archive directory: %w", err)
 	}
 
-	// Move with timestamp suffix
+	// Move with timestamp suffix.
+	// L16: the timestamp is second-granular, so two archives in the same
+	// second (startup archive + an immediate manual reindex) produced the same
+	// path and the second rename silently overwrote the first archive.
 	timestamp := time.Now().Format("20060102-150405")
 	archivePath := filepath.Join(archiveDir, "index-"+section+"-"+timestamp+".json")
+	for n := 1; ; n++ {
+		if _, err := os.Stat(archivePath); os.IsNotExist(err) {
+			break
+		}
+		if n >= 1000 {
+			return fmt.Errorf("could not find a free archive name for %s near %s", section, timestamp)
+		}
+		archivePath = filepath.Join(archiveDir, fmt.Sprintf("index-%s-%s-%d.json", section, timestamp, n))
+	}
 
 	if err := os.Rename(currentPath, archivePath); err != nil {
 		// On some systems (e.g., cross-device), Rename may fail; fall back to copy+delete
@@ -846,7 +862,10 @@ func saveIndex(cfg *Config, section string, data interface{}) error {
 		return fmt.Errorf("marshal index: %w", err)
 	}
 
-	tmpPath := path + ".tmp"
+	// L1: unique scratch name — debounced index saves can run concurrently with
+	// a scan-triggered save for the same section, and a shared ".tmp" name let
+	// them stomp on each other between write and rename.
+	tmpPath := cacheTempPath(path)
 	if err := os.WriteFile(tmpPath, jsonData, 0644); err != nil {
 		return fmt.Errorf("write temp index: %w", err)
 	}
@@ -1085,11 +1104,21 @@ func verifyImagesSection(cfg *Config, db *InMemoryDB, section, dir string) bool 
 			if f.Type == "video" {
 				tags = FilterTags([]string{folder})
 			}
+			// L11: hashing can fail transiently (file locked by an in-progress
+			// download, network drive hiccup). Blanking FileHash on the way
+			// through would permanently break rename detection and dedup
+			// bookkeeping for a file that is otherwise fine, so skip the whole
+			// update — including Mtime — and let the next verify pass retry.
+			newHash := computeFileHash(fullPath)
+			if newHash == "" {
+				log.Printf("[VERIFY] Warning: could not hash %s, keeping previous record this pass", relPath)
+				continue
+			}
 			f.Mtime = info.ModTime().Unix()
 			f.FileSize = info.Size()
 			f.Number = num
 			f.Tags = dedupeTags(tags)
-			f.FileHash = computeFileHash(fullPath)
+			f.FileHash = newHash
 			// Batch the write into the final apply splice below instead of
 			// SaveFile per modified file (each acquisition would re-open the
 			// reader-starvation window).
@@ -1187,6 +1216,31 @@ func verifyImagesSection(cfg *Config, db *InMemoryDB, section, dir string) bool 
 		}
 	}
 
+	// M14: a disconnected/unmounted network share (or an expired SMB session)
+	// makes every stat fail with IsNotExist, which would otherwise empty the
+	// live section while the walk finds nothing to re-add. Emptying a gallery
+	// index is the expensive, user-visible mistake, and "over half the library
+	// vanished and nothing new was found" is much more likely to be a mount
+	// fault than a delete storm — but only when the library root itself is
+	// unreadable or the walk failed. On a healthy filesystem a genuine mass
+	// delete walks fine and is applied normally.
+	rootStatErr := error(nil)
+	if _, err := os.Stat(dir); err != nil {
+		rootStatErr = err
+	}
+	liveRemovals := 0
+	for ri := range removed {
+		if !consumedRemoved[ri] {
+			liveRemovals++
+		}
+	}
+	skipRemovals := len(snapshot) > 0 && liveRemovals > len(snapshot)/2 && len(added) == 0 &&
+		(walkErr != nil || rootStatErr != nil)
+	if skipRemovals {
+		log.Printf("[VERIFY] SKIPPING %d removal(s) in %s: %d of %d indexed files appear gone, nothing new was found under %s, and the library itself is not fully readable (root=%v walk=%v). Treating as a disconnected library rather than a delete storm; the index is left untouched.",
+			liveRemovals, section, liveRemovals, len(snapshot), dir, rootStatErr, walkErr)
+	}
+
 	// Apply all changes atomically under one lock so the tag/hash/file maps
 	// are consistent at every point a concurrent reader can observe them.
 	trulyRemoved := 0
@@ -1257,6 +1311,11 @@ func verifyImagesSection(cfg *Config, db *InMemoryDB, section, dir string) bool 
 			continue
 		}
 		// Truly removed â€” delete as before.
+		if skipRemovals {
+			// M14: see the guard above — do not apply mass removals while the
+			// library itself is unreadable.
+			continue
+		}
 		if oldEntry, ok := db.files[r.relPath]; ok {
 			db.removeFileTagAssociations(r.relPath, oldEntry.Tags)
 			if oldEntry.FileHash != "" {
@@ -1481,7 +1540,14 @@ func verifyMangaSection(cfg *Config, db *InMemoryDB, section, dir string) bool {
 						break
 					}
 				}
-				if seriesObj != nil && len(seriesObj.Chapters) > 0 {
+				// L9: the old guard was `seriesObj != nil &&
+				// len(seriesObj.Chapters) > 0`, so a series the DB knows about
+				// but lists with NO chapters (scan interrupted mid-series, or
+				// images dropped into a chapter-less folder later) was skipped
+				// entirely and its new files were never discovered. An empty
+				// dbFiles set below already means "the DB expects nothing", so
+				// any media file on disk correctly triggers a rescan.
+				if seriesObj != nil {
 					// Build set of on-disk media file names
 					onDiskFiles := make(map[string]bool)
 					for _, sub := range subEntries {
@@ -1767,6 +1833,12 @@ type InMemoryDB struct {
 	// so revalidating an unchanged page costs a 304 without any caching layer
 	// that could serve stale pages forever.
 	rev atomic.Uint64
+
+	// pathCollisions records paths already warned about (M12), so a repeated
+	// scan of a library that genuinely has the same relative path in two
+	// sections logs the problem once instead of once per file per scan.
+	// Guarded by mu.
+	pathCollisions map[string]bool
 }
 
 // reindexResult is the cached outcome of the most recent reindex pass for a
@@ -1791,6 +1863,7 @@ func NewInMemoryDB() *InMemoryDB {
 		mangaFolders:    make(map[string][]Series),
 		scanning:        make(map[string]bool),
 		lastReindex:     make(map[string]reindexResult),
+		pathCollisions:  make(map[string]bool),
 	}
 }
 
@@ -1838,11 +1911,16 @@ func (db *InMemoryDB) saveFileLocked(f MediaFile) {
 
 	if old, exists := db.files[f.Path]; exists {
 		db.removeFileTagAssociations(f.Path, old.Tags)
-		if old.FileHash != "" {
+		// M13: only drop the old hash when THIS path actually owns the hash
+		// mapping. Duplicate-content files are indexed rather than skipped, so
+		// another file may legitimately share the hash; the unconditional
+		// delete cleared it from hashesBySection while leaving the other file's
+		// hashToPath entry behind, corrupting dedup bookkeeping for a file this
+		// one has nothing to do with. (The hashToPath delete below was already
+		// ownership-checked; this now mirrors it.)
+		if old.FileHash != "" && db.hashToPath[f.Section] != nil && db.hashToPath[f.Section][old.FileHash] == f.Path {
 			delete(db.hashesBySection[f.Section], old.FileHash)
-			if db.hashToPath[f.Section] != nil && db.hashToPath[f.Section][old.FileHash] == f.Path {
-				delete(db.hashToPath[f.Section], old.FileHash)
-			}
+			delete(db.hashToPath[f.Section], old.FileHash)
 		}
 	}
 
@@ -2156,7 +2234,22 @@ func (db *InMemoryDB) SaveMangaFolders(section string, folders []Series) {
 					Type:    "image",
 					Section: section,
 				}
-				db.files[f.Path] = f
+	// M12 (detection): db.files is keyed by section-RELATIVE path, so two
+	// sections holding the same relative path share one entry and the later
+	// writer wins. Making the key section-qualified would require re-keying the
+	// tag reverse index (which stores bare paths) and reworking every
+	// path-only lookup in the API layer — a much larger change than fits here.
+	// Until that is done, at least make the collision visible: log it once per
+	// path so the operator can rename one of the two files instead of silently
+	// losing tags/hash bookkeeping to whichever section scanned last.
+	if prev, exists := db.files[f.Path]; exists && prev.Section != f.Section {
+		if !db.pathCollisions[f.Path] {
+			db.pathCollisions[f.Path] = true
+			log.Printf("[DB] WARNING: relative path %q exists in both sections %q and %q; db.files is keyed by path alone (M12), so tag/hash updates for this path now apply to %q. Rename the file in one section to disambiguate.", f.Path, prev.Section, f.Section, f.Section)
+		}
+	}
+
+	db.files[f.Path] = f
 				db.filesBySection[section][f.Path] = true
 			}
 		}
@@ -2440,6 +2533,35 @@ func (db *InMemoryDB) GetFilesByTag(tag, section string) []MediaFile {
 	return files
 }
 
+// Tag limits (L7). Tag names arrive from the admin console and from bulk
+// operations with no bounds; every name lands in db.tags (a reverse index held
+// in memory) and is rewritten into the section index JSON on every save, so an
+// unbounded name or a junk-filled file costs memory and I/O forever.
+const (
+	maxTagNameLen  = 64
+	maxTagsPerFile = 500
+)
+
+// sanitizeTags trims names, drops empties and over-long entries, caps the count
+// per file, and reports how many entries were dropped.
+func sanitizeTags(tags []string) ([]string, int) {
+	out := make([]string, 0, len(tags))
+	dropped := 0
+	for _, raw := range tags {
+		t := strings.TrimSpace(raw)
+		if t == "" || len(t) > maxTagNameLen {
+			dropped++
+			continue
+		}
+		out = append(out, t)
+	}
+	if len(out) > maxTagsPerFile {
+		dropped += len(out) - maxTagsPerFile
+		out = out[:maxTagsPerFile]
+	}
+	return out, dropped
+}
+
 // UpdateFileTags updates tags for a specific file
 func (db *InMemoryDB) UpdateFileTags(path string, newTags []string) error {
 	db.mu.Lock()
@@ -2448,6 +2570,12 @@ func (db *InMemoryDB) UpdateFileTags(path string, newTags []string) error {
 	file, ok := db.files[path]
 	if !ok {
 		return fmt.Errorf("file not found: %s", path)
+	}
+
+	newTags, dropped := sanitizeTags(newTags)
+	if dropped > 0 {
+		log.Printf("[TAGS] Dropped %d invalid/over-cap tag(s) while updating %s (max %d chars, max %d per file)",
+			dropped, path, maxTagNameLen, maxTagsPerFile)
 	}
 
 	// Remove file from old tag associations (shared invariant helper).
@@ -2459,6 +2587,13 @@ func (db *InMemoryDB) UpdateFileTags(path string, newTags []string) error {
 
 	// Add file to new tag associations (shared invariant helper).
 	db.addFileTagAssociations(path, file.Tags)
+
+	// H2: tag edits change what /api/gallery/files returns for a tag-filtered
+	// query, and that endpoint's ETag is built from rev + query params. Without
+	// a bump here the client's revalidation keeps matching the previous ETag
+	// and gets a permanent 304, so the edited page stays stale until the next
+	// unrelated mutation.
+	db.rev.Add(1)
 
 	return nil
 }
@@ -2496,6 +2631,16 @@ func (db *InMemoryDB) addFileTagAssociations(path string, newTags []string) {
 
 // BulkUpdateTags performs bulk tag operations
 func (db *InMemoryDB) BulkUpdateTags(paths []string, add, remove, set []string) map[string]interface{} {
+	// L7: bound the tag names up front — see sanitizeTags.
+	var droppedAdd, droppedRemove, droppedSet int
+	add, droppedAdd = sanitizeTags(add)
+	remove, droppedRemove = sanitizeTags(remove)
+	set, droppedSet = sanitizeTags(set)
+	if droppedAdd+droppedRemove+droppedSet > 0 {
+		log.Printf("[TAGS] Bulk update: dropped %d add / %d remove / %d set tag(s) as invalid or over-cap (max %d chars, max %d per file)",
+			droppedAdd, droppedRemove, droppedSet, maxTagNameLen, maxTagsPerFile)
+	}
+
 	db.mu.Lock()
 	defer db.mu.Unlock()
 
@@ -2542,12 +2687,23 @@ func (db *InMemoryDB) BulkUpdateTags(paths []string, add, remove, set []string) 
 			newTags = append(newTags, tag)
 		}
 		file.Tags = dedupeTags(newTags)
+		// L7: the union of existing + added tags can still exceed the per-file
+		// cap even when every input name was valid.
+		if len(file.Tags) > maxTagsPerFile {
+			file.Tags = file.Tags[:maxTagsPerFile]
+		}
 		db.files[path] = file
 
 		// Add new tag associations (shared invariant helper).
 		db.addFileTagAssociations(path, file.Tags)
 
 		updated++
+	}
+
+	// H2: see UpdateFileTags — the paginated gallery's ETag must move when the
+	// tag reverse index changes or filtered pages revalidate as 304 forever.
+	if updated > 0 {
+		db.rev.Add(1)
 	}
 
 	return map[string]interface{}{
@@ -2645,13 +2801,20 @@ func (db *InMemoryDB) FlushTags(tags []string, section string, flushAll bool) ma
 	updated := 0
 	removedTagInstances := 0
 
-	for _, path := range candidatePaths {
+	// flushPath applies the flush to one file against its CURRENT tag list,
+	// under the held write lock. Only the being-flushed tag's association is
+	// torn down in db.tags; survivor tags are left untouched, avoiding the
+	// O(N^2) teardown+re-append that removeFileTagAssociations + re-add would
+	// incur for popular survivor tags during a full flush.
+	flushPath := func(path string) {
 		file, ok := db.files[path]
 		if !ok || len(file.Tags) == 0 {
-			continue
+			return
+		}
+		if section != "" && file.Section != section {
+			return
 		}
 
-		// Recompute the removal against the CURRENT tag list.
 		newTags := make([]string, 0, len(file.Tags))
 		changed := false
 		for _, tag := range file.Tags {
@@ -2659,11 +2822,6 @@ func (db *InMemoryDB) FlushTags(tags []string, section string, flushAll bool) ma
 			if flushAll || removeSet[lc] {
 				changed = true
 				removedTagInstances++
-				// Remove ONLY this (being-flushed) tag's association from
-				// the reverse index. Survivor tags are left untouched in
-				// db.tags, avoiding the O(N^2) teardown+re-append that
-				// removeFileTagAssociations + re-add would incur for
-				// popular survivor tags during a full flush.
 				db.tags[lc] = removeFromSlice(db.tags[lc], path)
 				if len(db.tags[lc]) == 0 {
 					delete(db.tags, lc)
@@ -2673,7 +2831,7 @@ func (db *InMemoryDB) FlushTags(tags []string, section string, flushAll bool) ma
 			}
 		}
 		if !changed {
-			continue
+			return
 		}
 
 		// Write the new tag set. Survivor associations in db.tags were never
@@ -2682,6 +2840,45 @@ func (db *InMemoryDB) FlushTags(tags []string, section string, flushAll bool) ma
 		file.Tags = newTags
 		db.files[path] = file
 		updated++
+	}
+
+	for _, path := range candidatePaths {
+		flushPath(path)
+	}
+
+	// L18: Phase 1 collected the candidate set under RLock, so a file tagged
+	// with a flushed tag after Phase 1 was never a candidate. The reverse
+	// index is authoritative, so drain it while still holding the write lock.
+	// Terminates on "no progress": anything still listed after a pass either
+	// belongs to another section (legitimately untouched when a section filter
+	// is set) or is already clean. With no concurrent tag edit the drain costs
+	// a handful of map lookups and zero work.
+	for {
+		var stragglers []string
+		if flushAll {
+			for _, paths := range db.tags {
+				stragglers = append(stragglers, paths...)
+			}
+		} else {
+			for lc := range removeSet {
+				stragglers = append(stragglers, db.tags[lc]...)
+			}
+		}
+		if len(stragglers) == 0 {
+			break
+		}
+		before := removedTagInstances
+		for _, path := range stragglers {
+			flushPath(path)
+		}
+		if removedTagInstances == before {
+			break
+		}
+	}
+
+	// H2: see UpdateFileTags.
+	if updated > 0 {
+		db.rev.Add(1)
 	}
 	db.mu.Unlock()
 
@@ -2706,7 +2903,17 @@ func (db *InMemoryDB) ScanDirectory(section, folder string, quick bool) error {
 		return fmt.Errorf("directory not configured for section %s", section)
 	}
 
-	log.Printf("[SCAN] Rescanning %s/%s (quick=%v)", section, folder, quick)
+	// L5: `folder` is advisory. There is no subtree-scoped rescan for the
+	// images section (ScanImages walks the whole library and atomically
+	// replaces the section), and manga sections are re-read at series
+	// granularity anyway, so a folder-scoped request always becomes a
+	// whole-section job. Say so instead of printing a path that implies a
+	// narrower scan.
+	if folder != "" {
+		log.Printf("[SCAN] Rescanning ALL of %s (quick=%v) — folder %q cannot be scanned in isolation", section, quick, folder)
+	} else {
+		log.Printf("[SCAN] Rescanning %s (quick=%v)", section, quick)
+	}
 
 	if quick {
 		// Quick mode: verify and only update if changes detected.
@@ -2833,6 +3040,22 @@ func rescanSection(cfg *Config, section, dir string, db *InMemoryDB) {
 	}()
 }
 
+// snapshotSectionDirs copies cfg.Directories under configMu (L17), so callers
+// that iterate it on a background loop can never observe a concurrent map
+// write from a config handler.
+func snapshotSectionDirs(cfg *Config) map[string]string {
+	if cfg == nil {
+		return nil
+	}
+	configMu.Lock()
+	defer configMu.Unlock()
+	out := make(map[string]string, len(cfg.Directories))
+	for k, v := range cfg.Directories {
+		out[k] = v
+	}
+	return out
+}
+
 // startPeriodicRescan launches a background goroutine that periodically rescans
 // all configured directories. It waits for the initial scan to complete (initialWait)
 // before starting the periodic timer.
@@ -2857,7 +3080,14 @@ func startPeriodicRescan(cfg *Config, db *InMemoryDB, initialWait time.Duration)
 		defer ticker.Stop()
 
 		for range ticker.C {
-			for section, dir := range cfg.Directories {
+			// L17: snapshot the section map under configMu rather than
+			// iterating the live shared *Config. Today Directories is never
+			// mutated at runtime, but a runtime config write while this loop
+			// iterates the same map is a fatal concurrent-map crash, not just
+			// a data race — copying it here removes the assumption for free.
+			// (The scalar reads below — RescanIntervalSec/ThumbnailCacheMB —
+			// are read-only after startup and stay on the live pointer.)
+			for section, dir := range snapshotSectionDirs(cfg) {
 				if dir == "" {
 					continue
 				}
@@ -3044,9 +3274,20 @@ type minWriteRateWriter struct {
 	lastCheck    time.Time     // time of last rate check/reset
 	startTime    time.Time     // time the handler started
 	handlerDone  atomic.Bool   // set when the handler has returned; prevents late abort actions
+	// dead is set under mu by the monitor immediately before it hijacks the
+	// connection (M11). Writes that start after that point fail fast instead of
+	// writing into a hijacked connection.
+	dead bool
 }
 
 func (w *minWriteRateWriter) Write(data []byte) (int, error) {
+	w.mu.Lock()
+	if w.dead {
+		w.mu.Unlock()
+		return 0, fmt.Errorf("connection closed by slow-client monitor")
+	}
+	w.mu.Unlock()
+
 	n, err := w.ResponseWriter.Write(data)
 	if err != nil {
 		return n, err
@@ -3190,6 +3431,16 @@ func MinWriteRateMiddleware(minRateBytesPerSec int, initialTimeout time.Duration
 						log.Printf("[RATE LIMIT] Terminating slow connection from %s: rate below %d bytes/sec (elapsed: %v, last write: %v ago)",
 							c.ClientIP(), minRateBytesPerSec, elapsed, lastWriteAgo)
 
+						// M11: mark the writer dead BEFORE hijacking so the
+						// handler's next Write fails fast instead of writing
+						// into a connection we are about to take over. Without
+						// this, a handler mid-Write can race the Hijack and the
+						// stdlib panics inside the handler goroutine ("response
+						// Write on hijacked connection").
+						wrapper.mu.Lock()
+						wrapper.dead = true
+						wrapper.mu.Unlock()
+
 						// Close the underlying connection to immediately stop I/O.
 						// Only the Hijack() call itself is recover-wrapped: the
 						// stdlib panics with "Hijack called after ServeHTTP
@@ -3237,6 +3488,23 @@ func MinWriteRateMiddleware(minRateBytesPerSec int, initialTimeout time.Duration
 // use the Go imaging library with JPEG encoding instead of WebP.
 var ffmpegAvailable bool
 
+// M6: the RESOLVED absolute paths detected by detectFFmpeg. Previously the
+// resolved paths were logged and thrown away, so every exec re-resolved the
+// bare names via PATH: a ffmpeg that is not on PATH at all set
+// ffmpegAvailable=true and then failed on every call (silent JPEG-only
+// fallback while the logs claimed WebP), and the resolution could change
+// between detection and invocation.
+var (
+	ffmpegBin  = "ffmpeg"
+	ffprobeBin = "ffprobe"
+)
+
+// ffmpegTimeout bounds every ffprobe/ffmpeg invocation (H1). A crafted,
+// corrupt, or network-stalled media input otherwise blocks the calling
+// goroutine indefinitely — and the bucket-0 thumbnail queue has a single
+// consumer, so ONE hung file stops all gallery thumbnails until restart.
+const ffmpegTimeout = 60 * time.Second
+
 // detectFFmpeg checks whether ffmpeg and ffprobe are available on the system.
 // It searches PATH first, then common install directories on Windows/macOS/Linux.
 func detectFFmpeg() {
@@ -3277,7 +3545,9 @@ func detectFFmpeg() {
 
 	if ffmpegPath != "" && ffprobePath != "" {
 		ffmpegAvailable = true
-		log.Printf("[FFMPEG] Detected ffmpeg=%s ffprobe=%s â€” video thumbnails and WebP output enabled", ffmpegPath, ffprobePath)
+		ffmpegBin = ffmpegPath
+		ffprobeBin = ffprobePath
+		log.Printf("[FFMPEG] Detected ffmpeg=%s ffprobe=%s — video thumbnails and WebP output enabled", ffmpegPath, ffprobePath)
 	} else {
 		ffmpegAvailable = false
 		log.Printf("[FFMPEG] ffmpeg/ffprobe not found â€” video thumbnails will use raw copy fallback, image thumbnails will use JPEG encoding")
@@ -3454,8 +3724,17 @@ func isTerminal() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
+// Dependency download/extract bounds (L8). The URLs are fixed constants and the
+// install is admin-approved, but a stalled CDN or a hostile/rotted archive
+// should still fail with an error rather than hang or fill the disk.
+const (
+	downloadTimeout  = 15 * time.Minute
+	maxDownloadBytes = 512 << 20 // 512 MiB
+)
+
 func downloadFile(url, destPath string) error {
-	resp, err := http.Get(url)
+	client := &http.Client{Timeout: downloadTimeout}
+	resp, err := client.Get(url)
 	if err != nil {
 		return fmt.Errorf("download failed: %w", err)
 	}
@@ -3466,6 +3745,10 @@ func downloadFile(url, destPath string) error {
 	}
 
 	total := resp.ContentLength
+	if total > maxDownloadBytes {
+		return fmt.Errorf("download refused: %s declares %d bytes (cap %d)", url, total, int64(maxDownloadBytes))
+	}
+
 	out, err := os.Create(destPath)
 	if err != nil {
 		return fmt.Errorf("create file failed: %w", err)
@@ -3486,6 +3769,9 @@ func downloadFile(url, destPath string) error {
 				return fmt.Errorf("short write: wrote %d of %d bytes", written, n)
 			}
 			downloaded += int64(n)
+			if downloaded > maxDownloadBytes {
+				return fmt.Errorf("download refused after %d bytes (cap %d) — server sent more than declared", downloaded, int64(maxDownloadBytes))
+			}
 			if total > 0 {
 				pct := int(float64(downloaded) / float64(total) * 100)
 				if pct != lastPct && pct%10 == 0 {
@@ -3508,6 +3794,19 @@ func downloadFile(url, destPath string) error {
 	return nil
 }
 
+// hasDotDotSegment reports whether any PATH COMPONENT is exactly ".." (L8). The
+// previous guard rejected any name merely CONTAINING "..", which is both
+// over-broad (a legitimate file named "a..b.exe") and not actually the
+// invariant — only a ".." segment can ascend a directory.
+func hasDotDotSegment(p string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func extractFromZip(zipPath, globPattern, destDir string) (string, error) {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
@@ -3525,10 +3824,11 @@ func extractFromZip(zipPath, globPattern, destDir string) (string, error) {
 		if f.FileInfo().IsDir() {
 			continue
 		}
-		// Reject entries that contain ".." segments â€” a malicious archive
+		// Reject entries with ".." segments — a malicious archive
 		// could place "../../bin/ffmpeg.exe" and escape the install dir even
-		// if the basename matches the target.
-		if strings.Contains(f.Name, "..") {
+		// if the basename matches the target. L8: component-wise check, not a
+		// blanket "contains ..".
+		if hasDotDotSegment(f.Name) {
 			log.Printf("[DEP] Rejecting zip entry with path traversal segment: %q", f.Name)
 			continue
 		}
@@ -3578,14 +3878,35 @@ func extractZipFile(f *zip.File, destPath string) error {
 	}
 	defer rc.Close()
 
+	// L8: bound the decompressed size. A zip entry's header can declare any
+	// uncompressed size, and the copy below previously had no cap, so a small
+	// archive could fill the disk ("zip bomb"). Check the declared size first
+	// for a fast, clear rejection, and cap the actual read anyway.
+	if f.UncompressedSize64 > uint64(maxDownloadBytes) {
+		return fmt.Errorf("refusing zip entry %q: declares %d uncompressed bytes (cap %d)", f.Name, f.UncompressedSize64, int64(maxDownloadBytes))
+	}
+	declared := int64(f.UncompressedSize64)
+
 	out, err := os.OpenFile(destPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
 	if err != nil {
 		return err
 	}
 	defer out.Close()
 
-	_, err = io.Copy(out, rc)
-	return err
+	written, err := io.Copy(out, io.LimitReader(rc, maxDownloadBytes+1))
+	if err != nil {
+		os.Remove(destPath)
+		return err
+	}
+	if written > maxDownloadBytes {
+		os.Remove(destPath)
+		return fmt.Errorf("refusing zip entry %q: expanded past %d bytes while extracting", f.Name, int64(maxDownloadBytes))
+	}
+	if declared > 0 && written < declared {
+		os.Remove(destPath)
+		return fmt.Errorf("zip entry %q truncated: wrote %d of %d declared bytes", f.Name, written, declared)
+	}
+	return nil
 }
 
 func checkAndInstallDependencies(cfg *Config, isDaemon bool) {
@@ -3698,7 +4019,13 @@ func getVideoDuration(videoPath string) (float64, error) {
 		return 0, fmt.Errorf("ffprobe not available")
 	}
 
-	cmd := exec.Command("ffprobe",
+	// H1: every ffprobe/ffmpeg call gets a context timeout — ffprobe can hang
+	// indefinitely on a corrupt or network-stalled input, and this runs on the
+	// single-consumer thumbnail queue.
+	ctx, cancel := context.WithTimeout(context.Background(), ffmpegTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, ffprobeBin,
 		"-v", "error",
 		"-show_entries", "format=duration",
 		"-of", "default=noprint_wrappers=1:nokey=1",
@@ -3710,6 +4037,9 @@ func getVideoDuration(videoPath string) (float64, error) {
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			return 0, fmt.Errorf("ffprobe timed out after %s for %s", ffmpegTimeout, videoPath)
+		}
 		return 0, fmt.Errorf("ffprobe failed: %w, stderr: %s", err, stderr.String())
 	}
 
@@ -3739,7 +4069,12 @@ func extractVideoFrame(videoPath string, timestamp float64, outputPath string) e
 	seconds := timestamp - float64(hours)*3600 - float64(minutes)*60
 	seekStr := fmt.Sprintf("%02d:%02d:%06.3f", hours, minutes, seconds)
 
-	cmd := exec.Command("ffmpeg",
+	ctx, cancel := context.WithTimeout(context.Background(), ffmpegTimeout)
+	defer cancel()
+
+	// H1: bounded (see getVideoDuration) — this runs on the single-consumer
+	// bucket-0 thumbnail worker, so one hung file wedges every thumbnail.
+	cmd := exec.CommandContext(ctx, ffmpegBin,
 		"-ss", seekStr, // Seek to timestamp
 		"-i", videoPath, // Input file
 		"-vframes", "1", // Extract 1 frame
@@ -3753,6 +4088,10 @@ func extractVideoFrame(videoPath string, timestamp float64, outputPath string) e
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			os.Remove(outputPath)
+			return fmt.Errorf("ffmpeg frame extraction timed out after %s for %s", ffmpegTimeout, videoPath)
+		}
 		return fmt.Errorf("ffmpeg frame extraction failed: %w, stderr: %s", err, stderr.String())
 	}
 
@@ -3777,34 +4116,38 @@ func convertToWebP(inputPath, outputPath string) error {
 		return fmt.Errorf("ffmpeg not available â€” use JPEG fallback")
 	}
 
-	cmd := exec.Command("ffmpeg",
+	// M3: ffmpeg writes to a scratch file in the destination directory and is
+	// renamed into place only on success. ffmpeg used to write the final path
+	// directly, so a concurrent reader could serve a half-written WebP, and a
+	// timeout/crash mid-encode left a plausible-looking truncated file that
+	// CheckCache then treated as a hit — permanently.
+	tmpPath := cacheTempPath(outputPath)
+	ctx, cancel := context.WithTimeout(context.Background(), ffmpegTimeout)
+	defer cancel()
+
+	// H1: bounded (see getVideoDuration).
+	cmd := exec.CommandContext(ctx, ffmpegBin,
 		"-i", inputPath,
 		"-y",              // Overwrite output
 		"-nostdin",        // No stdin interaction
 		"-c:v", "libwebp", // Use libwebp encoder explicitly
-		"-lossless", "0", // Lossy mode for smaller files
+		"-lossless", "0",        // Lossy mode for smaller files
 		"-compression_level", "4", // Good quality/speed tradeoff (0-6)
 		"-q:v", "80", // Quality factor (0-100, higher = better)
-		outputPath)
+		tmpPath)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
 	if err := cmd.Run(); err != nil {
+		os.Remove(tmpPath)
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("ffmpeg WebP conversion timed out after %s", ffmpegTimeout)
+		}
 		return fmt.Errorf("ffmpeg WebP conversion failed: %w, stderr: %s", err, stderr.String())
 	}
 
-	// Verify output
-	info, err := os.Stat(outputPath)
-	if err != nil {
-		return fmt.Errorf("WebP output file missing: %w", err)
-	}
-	if info.Size() == 0 {
-		os.Remove(outputPath)
-		return fmt.Errorf("ffmpeg produced empty WebP output")
-	}
-
-	return nil
+	return publishCacheFile(tmpPath, outputPath)
 }
 
 // ffmpegThumbFromUndecodable transcodes an image that Go's imaging stack
@@ -3841,13 +4184,20 @@ func ffmpegThumbFromUndecodable(inputPath, outputPath string, maxWidth, maxHeigh
 		"-frames:v", "1", // Still image: one frame
 		"-an",            // No audio
 	}, args...)
+	// M3 + H1: scratch output renamed on success, and bounded — the caller is
+	// the single-consumer thumbnail worker (or one of the 5 responsive
+	// workers), and ffmpeg on a hostile input can hang indefinitely.
+	tmpPath := cacheTempPath(outputPath)
+	ctx, cancel := context.WithTimeout(context.Background(), ffmpegTimeout)
+	defer cancel()
+
 	cmdArgs = append(cmdArgs,
 		"-c:v", "libwebp", // Use libwebp encoder explicitly
 		"-lossless", "0",          // Lossy mode for smaller files
 		"-compression_level", "4", // Good quality/speed tradeoff (0-6)
-		"-q:v", "80",              // Quality factor (0-100, higher = better)
-		outputPath)
-	cmd := exec.Command("ffmpeg", cmdArgs...)
+		"-q:v", "80", // Quality factor (0-100, higher = better)
+		tmpPath)
+	cmd := exec.CommandContext(ctx, ffmpegBin, cmdArgs...)
 
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -3855,24 +4205,18 @@ func ffmpegThumbFromUndecodable(inputPath, outputPath string, maxWidth, maxHeigh
 	if err := cmd.Run(); err != nil {
 		// ffmpeg -y creates the output file before it fails; a 0-byte
 		// leftover would poison CheckCache into "serving" an empty thumb.
-		os.Remove(outputPath)
+		os.Remove(tmpPath)
 		tail := strings.TrimSpace(stderr.String())
 		if len(tail) > 300 {
 			tail = tail[len(tail)-300:]
 		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return fmt.Errorf("ffmpeg thumbnail timed out after %s", ffmpegTimeout)
+		}
 		return fmt.Errorf("ffmpeg thumbnail failed: %w, stderr: %s", err, tail)
 	}
 
-	info, err := os.Stat(outputPath)
-	if err != nil {
-		return fmt.Errorf("ffmpeg thumbnail output missing: %w", err)
-	}
-	if info.Size() == 0 {
-		os.Remove(outputPath)
-		return fmt.Errorf("ffmpeg produced empty thumbnail output")
-	}
-
-	return nil
+	return publishCacheFile(tmpPath, outputPath)
 }
 
 // ============================================================
@@ -3934,6 +4278,18 @@ type ThumbnailPool struct {
 	cacheMiss    atomic.Uint64
 	wg           sync.WaitGroup
 	shuttingDown atomic.Bool
+
+	// stopOnce makes Stop idempotent (H5): main() defers thumbnailPool.Stop()
+	// and the graceful-shutdown path calls it explicitly, so without this the
+	// second close of tp.queue panics with "close of closed channel" on every
+	// shutdown (exit code 2, plus a crash dialog in tray mode).
+	stopOnce sync.Once
+
+	// stopMu closes the Submit-vs-Stop window (L2): a submit that has already
+	// passed the shuttingDown check but has not yet sent would otherwise race
+	// with close(queue) → send on closed channel. Submits take the read lock;
+	// Stop takes the write lock before closing.
+	stopMu sync.RWMutex
 
 	// queuedMu guards queuedJobs, which enables cheap dedup: TrySubmit skips
 	// enqueueing a job whose section|path|bucket key is already queued. This
@@ -4025,12 +4381,23 @@ func (job *ThumbnailJob) poolKey() string {
 	return job.Section + "|" + job.OriginalPath + "|" + strconv.Itoa(job.Bucket)
 }
 
+// enqueue is the single choke point for handing a job to a queue, so it is
+// also where the shutdown race is guarded (L2): the shuttingDown check and the
+// non-blocking send happen under stopMu.RLock, which Stop holds exclusively
+// when it closes the queues.
 func (tp *ThumbnailPool) enqueue(job ThumbnailJob, queue chan ThumbnailJob) error {
+	tp.stopMu.RLock()
+	if tp.shuttingDown.Load() {
+		tp.stopMu.RUnlock()
+		return fmt.Errorf("thumbnail pool shutting down")
+	}
 	select {
 	case queue <- job:
+		tp.stopMu.RUnlock()
 		debugLog("Thumbnail job queued: %s (bucket: %d)", job.OriginalPath, job.Bucket)
 		return nil
 	default:
+		tp.stopMu.RUnlock()
 		return fmt.Errorf("thumbnail queue full")
 	}
 }
@@ -4080,9 +4447,16 @@ func (tp *ThumbnailPool) queueFor(job ThumbnailJob) chan ThumbnailJob {
 }
 
 func (tp *ThumbnailPool) Stop() {
-	tp.shuttingDown.Store(true)
-	close(tp.queue)
-	close(tp.thumbQueue)
+	tp.stopOnce.Do(func() {
+		tp.shuttingDown.Store(true)
+		// L2: exclusive with the submits' RLock, so nothing is mid-send when
+		// the queues close. Release before wg.Wait() — a worker that is still
+		// draining may itself enqueue, and would otherwise block here.
+		tp.stopMu.Lock()
+		close(tp.queue)
+		close(tp.thumbQueue)
+		tp.stopMu.Unlock()
+	})
 	tp.wg.Wait()
 }
 
@@ -4114,34 +4488,153 @@ func (tp *ThumbnailPool) writePlaceholderThumb(cachePath string) (string, error)
 	// recognizes, so going through it silently failed every placeholder write
 	// ("unknown image format") — undecodable sources never got their
 	// placeholder and churned retries forever.
-	f, err := os.Create(cachePath)
+	//
+	// M3: encode into a scratch file and rename, so a reader never sees a
+	// half-written placeholder and a failure can't leave an empty ".ph".
+	tmpPath := cacheTempPath(cachePath)
+	f, err := os.Create(tmpPath)
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
-	if err := jpeg.Encode(f, ph, &jpeg.Options{Quality: 80}); err != nil {
-		os.Remove(cachePath)
-		return "", fmt.Errorf("failed to save placeholder thumbnail: %w", err)
+	if encErr := jpeg.Encode(f, ph, &jpeg.Options{Quality: 80}); encErr != nil {
+		f.Close()
+		os.Remove(tmpPath)
+		return "", fmt.Errorf("failed to save placeholder thumbnail: %w", encErr)
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		os.Remove(tmpPath)
+		return "", closeErr
+	}
+	if err := publishCacheFile(tmpPath, cachePath); err != nil {
+		return "", err
 	}
 	return cachePath, nil
+}
+
+// thumbnailKey is THE cache-key hash for one source: 16 hex chars over
+// section + normalized relative path.
+//
+// H4: the section must be part of the key. Two sections can hold the same
+// relative path (e.g. "x.jpg" in both images and h-manga), and /api/thumbnail's
+// gate lets ?section=manga through anonymously — with a path-only key, a
+// thumbnail generated for the gated section was served to an anonymous request
+// that merely named a public section. AuditSection, FindOrphans and
+// buildAllSectionsKeepSet all compute keep-sets, and they MUST use this
+// function: if the key changes anywhere, the others have to change with it or
+// every cache file is judged an orphan and culled.
+func thumbnailKey(section, relPath string) string {
+	// Normalize path separators to forward slashes before hashing so cache keys
+	// are consistent regardless of whether paths came from the DB (forward
+	// slashes) or from SanitizePath/filepath.Clean (backslashes on Windows).
+	normalizedPath := filepath.ToSlash(relPath)
+	hash := sha256.Sum256([]byte(section + "\x00" + normalizedPath))
+	return hex.EncodeToString(hash[:])[:16]
+}
+
+// cacheTmpSeq keeps scratch file names unique so two workers touching the same
+// key never share a scratch path.
+var cacheTmpSeq atomic.Uint64
+
+// cacheTempPath returns a unique scratch path in dest's own directory that
+// KEEPS dest's extension — the imaging library (and ffmpeg's muxer selection)
+// infer the output format from it, so a plain ".tmp" suffix would break
+// encoding, and writing in the same directory is what makes the rename atomic.
+func cacheTempPath(dest string) string {
+	ext := filepath.Ext(dest)
+	base := strings.TrimSuffix(dest, ext)
+	return fmt.Sprintf("%s.tmp%d-%d%s", base, os.Getpid(), cacheTmpSeq.Add(1), ext)
+}
+
+// publishCacheFile atomically moves a fully written scratch file onto a cache
+// path (M3), rejecting empty files. Every thumbnail writer must end with this:
+// os.Rename within a directory is atomic on both Windows
+// (MoveFileEx/MOVEFILE_REPLACE_EXISTING) and POSIX, so readers never observe a
+// half-written image and a crash mid-encode cannot poison the entry.
+func publishCacheFile(tmpPath, dest string) error {
+	info, err := os.Stat(tmpPath)
+	if err != nil {
+		os.Remove(tmpPath)
+		return fmt.Errorf("thumbnail scratch file missing before publish: %w", err)
+	}
+	if info.Size() == 0 {
+		os.Remove(tmpPath)
+		return fmt.Errorf("encoder produced empty thumbnail")
+	}
+	if err := os.Rename(tmpPath, dest); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// saveToCache encodes an image to a thumbnail cache path atomically (M3).
+// imaging.Save writes its destination directly; used bare, a concurrent reader
+// could serve a half-written file and any failure left junk at the cache path.
+func saveToCache(dst image.Image, cachePath string, opts ...imaging.EncodeOption) error {
+	tmp := cacheTempPath(cachePath)
+	if err := imaging.Save(dst, tmp, opts...); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return publishCacheFile(tmp, cachePath)
+}
+
+// sizeOrZero stats a file that was just written, without nil-dereferencing if
+// it vanished in between (L4). Returning 0 keeps the job result on the happy
+// path instead of panicking the worker and leaving the caller waiting the full
+// generation timeout for a thumbnail that actually exists.
+func sizeOrZero(path string) int64 {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	return info.Size()
+}
+
+// maxDecodePixels caps the source pixel count the thumbnail and responsive
+// streaming paths will decode (M1). image/jpeg, image/png, image/gif and
+// golang.org/x/image/webp all materialize the whole image (≈4 bytes/pixel), so
+// a 60k×60k PNG is ~14 GB of NRGBA — a decompression bomb. Five thumbnail
+// workers plus three streaming decoders can each be handed one, which takes the
+// process down on a LAN box with no authentication required. 50 MP (≈200 MB per
+// decode) is far above any real photo/manga page while bounding the worst case.
+const maxDecodePixels = 50_000_000
+
+// checkDecodeSize rejects a source whose header declares an unreasonable size,
+// BEFORE any pixel data is allocated — image.DecodeConfig reads only the
+// header. Formats the registry doesn't know (and unreadable/truncated headers)
+// pass through so the real decoder produces the error it already produces.
+func checkDecodeSize(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil {
+		return nil // unknown format / short header: imaging.Open reports it
+	}
+	if cfg.Width <= 0 || cfg.Height <= 0 {
+		return fmt.Errorf("invalid image dimensions %dx%d", cfg.Width, cfg.Height)
+	}
+	pixels := int64(cfg.Width) * int64(cfg.Height)
+	if pixels > maxDecodePixels {
+		return fmt.Errorf("image too large to decode: %dx%d (%d pixels, cap %d)", cfg.Width, cfg.Height, pixels, int64(maxDecodePixels))
+	}
+	return nil
 }
 
 // GetCachePath returns the cache path for a thumbnail or responsive image.
 // For thumbnails (bucket 0), all output is in WebP format (.webp extension).
 // For responsive images (bucket > 0), the original extension is preserved
 // (WebP source files use .jpg since the Go imaging library doesn't encode WebP).
-func (tp *ThumbnailPool) GetCachePath(relPath string, bucket int) string {
-	// Normalize path separators to forward slashes before hashing so cache keys
-	// are consistent regardless of whether paths came from the DB (forward
-	// slashes) or from SanitizePath/filepath.Clean (backslashes on Windows).
-	normalizedPath := filepath.ToSlash(relPath)
-
-	hash := sha256.Sum256([]byte(normalizedPath))
-	hashStr := hex.EncodeToString(hash[:])[:16]
+func (tp *ThumbnailPool) GetCachePath(section, relPath string, bucket int) string {
+	hashStr := thumbnailKey(section, relPath)
 
 	if bucket > 0 {
 		// Responsive cache structure â€” preserve original extension
-		ext := filepath.Ext(normalizedPath)
+		ext := filepath.Ext(filepath.ToSlash(relPath))
 		if strings.ToLower(ext) == ".webp" {
 			ext = ".jpg"
 		}
@@ -4157,15 +4650,15 @@ func (tp *ThumbnailPool) GetCachePath(relPath string, bucket int) string {
 // a distinct path lets the request path RETRY real generation for
 // placeholder-cached files (self-healing for transient failures like
 // download-time file locks) without the bulk audit ever re-queuing them.
-func (tp *ThumbnailPool) placeholderCachePath(relPath string) string {
-	return tp.GetCachePath(relPath, 0) + ".ph"
+func (tp *ThumbnailPool) placeholderCachePath(section, relPath string) string {
+	return tp.GetCachePath(section, relPath, 0) + ".ph"
 }
 
 // isPlaceholderCached reports whether a broken-image placeholder exists for
 // this source (and no real thumb does — callers check the real path first).
 // A 0-byte file (crash mid-write) does not count.
-func (tp *ThumbnailPool) isPlaceholderCached(relPath string) bool {
-	info, err := os.Stat(tp.placeholderCachePath(relPath))
+func (tp *ThumbnailPool) isPlaceholderCached(section, relPath string) bool {
+	info, err := os.Stat(tp.placeholderCachePath(section, relPath))
 	return err == nil && info.Size() > 0
 }
 
@@ -4174,12 +4667,12 @@ func (tp *ThumbnailPool) isPlaceholderCached(relPath string) bool {
 // Does NOT fall back to smaller buckets â€” a much smaller cached image looks worse
 // than generating the correct size on-the-fly, and the size mismatch causes
 // Content-Length discrepancies between HEAD and GET responses.
-func (tp *ThumbnailPool) CheckCache(relPath string, bucket int) (string, int, bool) {
+func (tp *ThumbnailPool) CheckCache(section, relPath string, bucket int) (string, int, bool) {
 	if bucket == 0 {
 		// Thumbnail tier — check WebP path first (current), then alternative
 		// paths. A 0-byte file (ffmpeg's -y leaves one when it fails) is a
 		// MISS, not a hit: serving an empty thumbnail poisons the cache.
-		cachePath := tp.GetCachePath(relPath, 0)
+		cachePath := tp.GetCachePath(section, relPath, 0)
 		if info, err := os.Stat(cachePath); err == nil && info.Size() > 0 {
 			tp.cacheHits.Add(1)
 			return cachePath, 0, true
@@ -4192,7 +4685,7 @@ func (tp *ThumbnailPool) CheckCache(relPath string, bucket int) (string, int, bo
 		}
 	} else {
 		// Responsive tier — only exact match, no fallbacks
-		cachePath := tp.GetCachePath(relPath, bucket)
+		cachePath := tp.GetCachePath(section, relPath, bucket)
 		if info, err := os.Stat(cachePath); err == nil && info.Size() > 0 {
 			tp.cacheHits.Add(1)
 			return cachePath, bucket, true
@@ -4233,11 +4726,9 @@ func (tp *ThumbnailPool) AuditSection(section string, db *InMemoryDB) (Thumbnail
 	result.Total = len(paths)
 
 	for _, e := range entries {
-		hash := sha256.Sum256([]byte(e.path))
-		hashStr := hex.EncodeToString(hash[:])[:16]
-		hashSet[hashStr] = true
+		hashSet[thumbnailKey(e.file.Section, e.path)] = true
 
-		cachePath := tp.GetCachePath(e.path, 0)
+		cachePath := tp.GetCachePath(e.file.Section, e.path, 0)
 		found := false
 		if _, err := os.Stat(cachePath); err == nil {
 			found = true
@@ -4251,7 +4742,7 @@ func (tp *ThumbnailPool) AuditSection(section string, db *InMemoryDB) (Thumbnail
 		// A cached broken-image placeholder counts as present: bulk
 		// generation must not re-queue undecodable files on every scan.
 		// The on-demand request path handles retry/regeneration instead.
-		if !found && tp.isPlaceholderCached(e.path) {
+		if !found && tp.isPlaceholderCached(e.file.Section, e.path) {
 			found = true
 		}
 
@@ -4280,9 +4771,7 @@ func (tp *ThumbnailPool) FindOrphans(section string, db *InMemoryDB, hashSet ...
 		hs = make(map[string]bool)
 		if paths, ok := db.filesBySection[section]; ok {
 			for path := range paths {
-				hash := sha256.Sum256([]byte(path))
-				hashStr := hex.EncodeToString(hash[:])[:16]
-				hs[hashStr] = true
+				hs[thumbnailKey(section, path)] = true
 			}
 		}
 		db.mu.RUnlock()
@@ -4302,11 +4791,20 @@ func (tp *ThumbnailPool) FindOrphans(section string, db *InMemoryDB, hashSet ...
 
 		name := entry.Name()
 		ext := strings.ToLower(filepath.Ext(name))
-		if ext != ".webp" && ext != ".jpg" {
+		// ".ph" placeholder sidecars are culled like any other entry (L3):
+		// they used to be skipped entirely, so placeholders for deleted
+		// sources accumulated forever and never counted against the size cap.
+		if ext != ".webp" && ext != ".jpg" && ext != ".ph" {
 			continue
 		}
 
+		// A placeholder is "<key>.webp.ph" — strip both infixes to recover the
+		// cache key that AuditSection/buildAllSectionsKeepSet produce.
 		hashPrefix := strings.TrimSuffix(name, filepath.Ext(name))
+		if ext == ".ph" {
+			hashPrefix = strings.TrimSuffix(hashPrefix, ".webp")
+		}
+		hashPrefix = strings.TrimSuffix(hashPrefix, filepath.Ext(hashPrefix))
 		if len(hashPrefix) != 16 {
 			continue
 		}
@@ -4359,11 +4857,9 @@ func buildAllSectionsKeepSet(db *InMemoryDB) map[string]bool {
 	hs := make(map[string]bool)
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	for _, paths := range db.filesBySection {
+	for section, paths := range db.filesBySection {
 		for path := range paths {
-			hash := sha256.Sum256([]byte(path))
-			hashStr := hex.EncodeToString(hash[:])[:16]
-			hs[hashStr] = true
+			hs[thumbnailKey(section, path)] = true
 		}
 	}
 	return hs
@@ -4423,7 +4919,9 @@ func (tp *ThumbnailPool) EnforceSizeCap(capBytes int64) int {
 			return nil //nolint:nilerr // walk errors just skip the file
 		}
 		ext := strings.ToLower(filepath.Ext(path))
-		if ext != ".webp" && ext != ".jpg" && ext != ".jpeg" {
+		// ".ph" placeholders count against the cap too (L3): they are real
+		// bytes on disk and used to be invisible to this accounting.
+		if ext != ".webp" && ext != ".jpg" && ext != ".jpeg" && ext != ".ph" {
 			return nil
 		}
 		total += info.Size()
@@ -4472,16 +4970,17 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 	isAnimated := ext == ".gif"
 	isImage := ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".webp" || ext == ".bmp"
 
-	cachePath := tp.GetCachePath(job.OriginalPath, job.Bucket)
+	cachePath := tp.GetCachePath(job.Section, job.OriginalPath, job.Bucket)
 
-	// Check if already cached
-	if info, err := os.Stat(cachePath); err == nil {
+	// Check if already cached. M3: a zero-length file is a MISS, not a hit —
+	// a truncated or empty entry that survives here gets served forever.
+	if info, err := os.Stat(cachePath); err == nil && info.Size() > 0 {
 		return cachePath, info.Size(), nil
 	}
 	// Also check legacy JPEG thumbnails for images (before WebP migration)
 	if !isVideo && job.Bucket == 0 && strings.HasSuffix(cachePath, ".webp") {
 		legacyJPGPath := strings.TrimSuffix(cachePath, ".webp") + ".jpg"
-		if info, err := os.Stat(legacyJPGPath); err == nil {
+		if info, err := os.Stat(legacyJPGPath); err == nil && info.Size() > 0 {
 			return legacyJPGPath, info.Size(), nil
 		}
 	}
@@ -4518,6 +5017,10 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 				if extractErr := extractVideoFrame(originalPath, seekTime, tmpFramePath); extractErr != nil {
 					log.Printf("[THUMB] Video frame extraction failed for %s: %v", job.OriginalPath, extractErr)
 					// Fall through to error
+				} else if sizeErr := checkDecodeSize(tmpFramePath); sizeErr != nil {
+					// M1: the frame's dimensions come from the video's own
+					// stream headers, which the file's author controls.
+					log.Printf("[THUMB] Refusing to decode oversized video frame for %s: %v", job.OriginalPath, sizeErr)
 				} else {
 					// Frame extracted â€” now resize and save as WebP thumbnail
 					src, imgErr := imaging.Open(tmpFramePath)
@@ -4575,7 +5078,7 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 							thumbPath = actualPath
 						} else {
 							// Responsive video frame â€” save as JPEG (bucket path uses original ext)
-							if saveErr := imaging.Save(dst, cachePath, imaging.JPEGQuality(85)); saveErr != nil {
+							if saveErr := saveToCache(dst, cachePath, imaging.JPEGQuality(85)); saveErr != nil {
 								return "", 0, fmt.Errorf("failed to save video frame thumbnail: %w", saveErr)
 							}
 							thumbPath = cachePath
@@ -4584,8 +5087,10 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 						debugLog("Generated video thumbnail: %s (frame at %.1fs, %dx%d -> %dx%d, bucket: %d)",
 							job.OriginalPath, seekTime, origWidth, origHeight, newWidth, newHeight, job.Bucket)
 
-						info, _ := os.Stat(thumbPath)
-						return thumbPath, info.Size(), nil
+						// L4: never nil-deref a file that vanished between save
+						// and stat — that panic is swallowed by the worker's
+						// recover and the caller then waits the full timeout.
+						return thumbPath, sizeOrZero(thumbPath), nil
 					}
 				}
 			}
@@ -4618,6 +5123,12 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 		// Seek to 0 seconds â€” first frame
 		if extractErr := extractVideoFrame(originalPath, 0, tmpFramePath); extractErr != nil {
 			return "", 0, fmt.Errorf("failed to extract GIF first frame: %w", extractErr)
+		}
+
+		// M1: the GIF's first frame is sized by the file's own headers — cap
+		// before decoding it.
+		if sizeErr := checkDecodeSize(tmpFramePath); sizeErr != nil {
+			return "", 0, sizeErr
 		}
 
 		// Open the extracted frame and resize it as a thumbnail
@@ -4673,7 +5184,7 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 			}
 			cachePath = actualPath
 		} else {
-			if saveErr := imaging.Save(dst, cachePath, imaging.JPEGQuality(85)); saveErr != nil {
+			if saveErr := saveToCache(dst, cachePath, imaging.JPEGQuality(85)); saveErr != nil {
 				return "", 0, fmt.Errorf("failed to save GIF frame thumbnail: %w", saveErr)
 			}
 		}
@@ -4692,6 +5203,15 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 	// Image thumbnail generation (static images only)
 	// ---------------------------------------------------------------
 	if isImage {
+		// M1: reject a decompression bomb before any pixel data is allocated.
+		// This is a hard failure rather than falling through to the ffmpeg
+		// rescue below: ffmpeg allocates full-frame buffers too, so "rescuing"
+		// a bomb just moves the OOM into a child process.
+		if sizeErr := checkDecodeSize(originalPath); sizeErr != nil {
+			log.Printf("[THUMB] Refusing to decode oversized source %s: %v", job.OriginalPath, sizeErr)
+			return "", 0, sizeErr
+		}
+
 		src, err := imaging.Open(originalPath)
 		if err != nil {
 			// Go's imaging stack can't decode this file (odd JPEG chroma
@@ -4711,7 +5231,7 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 				if tErr := ffmpegThumbFromUndecodable(originalPath, cachePath, fw, fh); tErr == nil {
 					if info, statErr := os.Stat(cachePath); statErr == nil {
 						log.Printf("[THUMB] Go decode failed (%v); ffmpeg rescued thumbnail: %s", err, job.OriginalPath)
-						os.Remove(tp.placeholderCachePath(job.OriginalPath))
+						os.Remove(tp.placeholderCachePath(job.Section, job.OriginalPath))
 						return cachePath, info.Size(), nil
 					}
 					// ffmpeg exited 0 but left nothing usable — clean the
@@ -4731,12 +5251,12 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 			//  - the bulk audit counts it present, so scans never re-queue it,
 			//  - the endpoint serves the placeholder directly (no 202 churn).
 			log.Printf("[THUMB] Image undecodable — caching placeholder: %s (%v)", job.OriginalPath, err)
-			actualPath, phErr := tp.writePlaceholderThumb(tp.placeholderCachePath(job.OriginalPath))
+			actualPath, phErr := tp.writePlaceholderThumb(tp.placeholderCachePath(job.Section, job.OriginalPath))
 			if phErr != nil {
 				return "", 0, fmt.Errorf("failed to open image: %w", err)
 			}
-			info, _ := os.Stat(actualPath)
-			return actualPath, info.Size(), nil
+			// L4: see the video branch.
+			return actualPath, sizeOrZero(actualPath), nil
 		}
 
 		// Get original dimensions
@@ -4844,9 +5364,9 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 			// Responsive tier â€” save with original extension (cache path already has correct ext)
 			srcExt := strings.ToLower(filepath.Ext(originalPath))
 			if srcExt == ".webp" {
-				err = imaging.Save(dst, cachePath, imaging.JPEGQuality(85))
+				err = saveToCache(dst, cachePath, imaging.JPEGQuality(85))
 			} else {
-				err = imaging.Save(dst, cachePath)
+				err = saveToCache(dst, cachePath)
 			}
 			if err != nil {
 				return "", 0, fmt.Errorf("failed to save thumbnail: %w", err)
@@ -4873,21 +5393,25 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 		}
 		if ffmpegAvailable && ffmpegThumbFromUndecodable(originalPath, cachePath, tfw, tfh) == nil {
 			log.Printf("[THUMB] No Go decode path for %s; ffmpeg rescued thumbnail", job.OriginalPath)
-			os.Remove(tp.placeholderCachePath(job.OriginalPath))
+			os.Remove(tp.placeholderCachePath(job.Section, job.OriginalPath))
 		} else {
 			log.Printf("[THUMB] No generation path for %s — caching placeholder", job.OriginalPath)
-			actualPath, phErr := tp.writePlaceholderThumb(tp.placeholderCachePath(job.OriginalPath))
+			actualPath, phErr := tp.writePlaceholderThumb(tp.placeholderCachePath(job.Section, job.OriginalPath))
 			if phErr != nil {
 				return "", 0, fmt.Errorf("no generation path for %s: %w", job.OriginalPath, phErr)
 			}
-			cachePath = actualPath
+			// Return DIRECTLY (like the image-undecodable branch): falling
+			// through would os.Remove() the .ph we just wrote (it deletes the
+			// sidecar that "successful generation" supersedes) and the shared
+			// tail would then stat a file that no longer exists.
+			return actualPath, sizeOrZero(actualPath), nil
 		}
 	}
 
 	// A successful generation supersedes any cached broken-image placeholder
 	// for this source — remove the ".ph" sidecar so the endpoint stops
 	// serving the placeholder and the self-healing retry loop ends.
-	os.Remove(tp.placeholderCachePath(job.OriginalPath))
+	os.Remove(tp.placeholderCachePath(job.Section, job.OriginalPath))
 
 	info, statErr := os.Stat(cachePath)
 	if statErr != nil {
@@ -4941,7 +5465,8 @@ func saveAsJPEGFallback(dst *image.NRGBA, cachePath string) (string, error) {
 	// Since bucket-0 thumbs use .webp in cache path, but we can't produce WebP,
 	// save as JPEG under a .jpg path instead.
 	jpegPath := strings.TrimSuffix(cachePath, ".webp") + ".jpg"
-	if err := imaging.Save(dst, jpegPath, imaging.JPEGQuality(80)); err != nil {
+	// M3: atomic publish (see saveToCache).
+	if err := saveToCache(dst, jpegPath, imaging.JPEGQuality(80)); err != nil {
 		return "", fmt.Errorf("failed to save JPEG fallback thumbnail: %w", err)
 	}
 	return jpegPath, nil
@@ -5111,6 +5636,16 @@ func streamResponsiveImage(ctx context.Context, c *gin.Context, originalPath str
 	case streamDecodeSem <- struct{}{}:
 	}
 	defer func() { <-streamDecodeSem }()
+
+	// M1: refuse to decode an oversized source, but degrade gracefully by
+	// streaming the original bytes instead — no allocation happens on that
+	// path, so there is no bomb risk (c.File streams with range support).
+	if sizeErr := checkDecodeSize(originalPath); sizeErr != nil {
+		log.Printf("[MEDIA STREAM] Refusing to decode oversized image %s, serving original: %v", sanitizedPath, sizeErr)
+		c.Header("X-Fallback", "oversized")
+		c.File(originalPath)
+		return
+	}
 
 	src, err := imaging.Open(originalPath)
 	if err != nil {
@@ -5386,6 +5921,17 @@ func streamWebPViaFfmpeg(c *gin.Context, img *image.NRGBA, cfg *Config, sanitize
 	// This ensures we don't leak the goroutine.
 	<-pipeDone
 
+	// M2: never publish a truncated encode. If ffmpeg exited non-zero — the
+	// RequestTimeoutSec kill, an encoder error, or a client disconnect
+	// mid-write — tmpPath holds a partial WebP, and the RIFF/VP8 sizes the
+	// seekable muxer wrote would be wrong. Serving it as a complete 200 gives
+	// the browser a corrupt image with no fallback at all, so bail out here and
+	// let the caller fall back to JPEG streaming.
+	if waitErr != nil {
+		log.Printf("[MEDIA STREAM] Not serving partial WebP for %s (ffmpeg exit %v, ctx=%v) — falling back to JPEG", sanitizedPath, waitErr, ctx.Err())
+		return false
+	}
+
 	// Step 4: Read the seekable-muxed WebP and send it complete with
 	// Content-Length. The seekable muxer writes correct RIFF/VP8 sizes, so no
 	// header patching is needed.
@@ -5448,6 +5994,12 @@ type logRing struct {
 	lines [][]byte  // completed lines, oldest first
 	next  int       // next write slot when full
 	full  bool      // whether the ring has wrapped
+	// seq is a monotonic count of completed lines ever stored (M5). The
+	// polling cursor in GET /api/logs compares against this, so it must never
+	// reset; deriving sequence numbers from ring position instead (the old
+	// i+1) wrapped back to <=1000 once the ring filled, and every client whose
+	// cursor was already at 1000 stopped seeing new lines forever.
+	seq   int
 	inner io.Writer // the real destination (file/buffer), nil for none
 }
 
@@ -5499,6 +6051,7 @@ func (r *logRing) Write(p []byte) (int, error) {
 			r.next = (r.next + 1) % logRingCapacity
 			r.full = true
 		}
+		r.seq++ // M5: monotonic sequence, independent of ring position
 	}
 	// Guard against runaway partial lines (no newline ever arriving): cap the
 	// buffer and flush it as a line anyway.
@@ -5513,6 +6066,7 @@ func (r *logRing) Write(p []byte) (int, error) {
 			r.next = (r.next + 1) % logRingCapacity
 			r.full = true
 		}
+		r.seq++ // M5: monotonic sequence, independent of ring position
 	}
 	return len(p), nil
 }
@@ -5528,19 +6082,24 @@ func logRingSnapshot(afterSeq int, limit int) (lines []string, newest int) {
 	if total == 0 {
 		return nil, afterSeq
 	}
-	// Sequence numbers: line i (0-based, oldest→newest order in the ring) has
-	// seq = i+1 counting from process start; when wrapped, oldest is at next.
+	// Sequence numbers (M5): monotonic across the process lifetime. Line i in
+	// oldest→newest order carries seq = seq - total + i + 1, so the newest
+	// line is always seq — and unlike the old i+1 scheme the numbers keep
+	// climbing after the ring wraps, so a polling client's cursor never
+	// becomes permanently "newest" and freeze the console. Before any wrap
+	// (seq == total) this is exactly i+1, i.e. unchanged behaviour.
 	type ringLine struct {
 		text string
 		seq  int
 	}
+	firstSeq := _logRing.seq - total + 1
 	all := make([]ringLine, 0, total)
 	for i := 0; i < total; i++ {
 		idx := i
 		if _logRing.full {
 			idx = (_logRing.next + i) % total
 		}
-		all = append(all, ringLine{string(_logRing.lines[idx]), i + 1})
+		all = append(all, ringLine{string(_logRing.lines[idx]), firstSeq + i})
 	}
 	if limit > 0 && len(all) > limit {
 		all = all[len(all)-limit:]
@@ -5797,6 +6356,52 @@ func SecurityHeadersMiddleware() gin.HandlerFunc {
 func MaxBodySize(maxBytes int64) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
+		c.Next()
+	}
+}
+
+// configuredSectionDir resolves a request's already-defaulted section to its
+// configured library root (M4).
+//
+// ValidateSection deliberately passes an absent/empty ?section= through, and
+// every media handler then substitutes its OWN default section. If that default
+// has no configured directory, filepath.Join("", relPath) returns relPath
+// unchanged — so the handler stats and serves files relative to the PROCESS
+// WORKING DIRECTORY, exposing any media-extension file under the server's CWD
+// (auth off: anyone; auth on: any signed-in user, since non-manga sections only
+// need a session). Handlers must fail closed on an unconfigured section instead.
+func configuredSectionDir(cfg *Config, section string) (string, bool) {
+	dir := cfg.Directories[section]
+	return dir, dir != ""
+}
+
+// MediaSafetyHeaders neutralizes the same-origin script-execution risk of
+// serving library-authored SVG (H3).
+//
+// SVG is a real image format on these galleries, so it can't simply be
+// blocked — but an SVG file dropped into a library directory is attacker-
+// authored markup served from the app's own origin with the session cookie
+// in scope. Opening such a URL top-level would otherwise run its script
+// against the app (every POST here is cookie-authenticated).
+//
+// The document's own CSP is the standard mitigation and keeps normal use
+// intact: an <img src=...> SVG never executes script, and an inline SVG
+// preview is unaffected, while a top-level open gets script-src blocked
+// entirely. Requests that navigate top-level (Sec-Fetch-Dest: document) are
+// additionally downgraded to a download so nothing renders in the origin.
+func MediaSafetyHeaders() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if strings.HasSuffix(strings.ToLower(c.Param("path")), ".svg") {
+			c.Header("X-Content-Type-Options", "nosniff")
+			// No script-src at all (default-src 'none' covers it), no fetch,
+			// no forms, no objects. Styling and data:/blob: images are allowed
+			// so ordinary decorative SVGs still render.
+			c.Header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src data: blob:")
+			c.Header("X-Frame-Options", "DENY")
+			if strings.EqualFold(c.GetHeader("Sec-Fetch-Dest"), "document") {
+				c.Header("Content-Disposition", "attachment")
+			}
+		}
 		c.Next()
 	}
 }
@@ -6171,6 +6776,12 @@ func ScanImages(ctx context.Context, dir string, db *InMemoryDB, section string)
 	// page while a scan was running. Batching collapses the reader-starvation
 	// window to one brief splice at the end.
 	var collected []MediaFile
+	// H7: per-entry walk errors are swallowed below (they must not abort the
+	// whole walk), so count them — otherwise a single unreadable subtree makes
+	// the collected set silently incomplete, and the "replace the section"
+	// splice at the end would remove every file under that subtree from the
+	// gallery until some later scan happens to be fully clean.
+	entryErrors := 0
 
 	walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		// Check for context cancellation
@@ -6181,6 +6792,7 @@ func ScanImages(ctx context.Context, dir string, db *InMemoryDB, section string)
 		}
 
 		if err != nil {
+			entryErrors++
 			log.Printf("[SCAN WARNING] Error accessing %s: %v", path, err)
 			return nil
 		}
@@ -6227,6 +6839,21 @@ func ScanImages(ctx context.Context, dir string, db *InMemoryDB, section string)
 		collected = append(collected, file)
 		return nil
 	})
+
+	// H7: if the walk did not complete cleanly — a CIFS/NFS fault, a permission
+	// error on one subtree, or the scan timeout firing partway through — the
+	// collected set is only PART of the library. Replacing the section with it
+	// would remove every file that was not reached (and, for a timeout, the
+	// whole tail of the walk) until some future scan happens to be clean. Keep
+	// the previous index and report the incomplete scan instead; the next clean
+	// pass picks up real deletions.
+	if walkErr != nil || entryErrors > 0 {
+		if walkErr == nil {
+			walkErr = fmt.Errorf("scan incomplete: %d path(s) could not be read", entryErrors)
+		}
+		log.Printf("[SCAN] %s: refusing to replace the index with a partial result (%d collected file(s), %d unreadable path(s), walk=%v) — previous index kept", section, len(collected), entryErrors, walkErr)
+		return walkErr
+	}
 
 	// Snapshot the pre-scan path set so the splice below can report which
 	// files are NEW (Console view / log tail feeds on these lines).
@@ -6546,6 +7173,7 @@ type rawFileConfig struct {
 type rawAuthConfig struct {
 	Enabled           *bool  `json:"enabled"`
 	AllowRegistration *bool  `json:"allow_registration"`
+	SecureCookies     *bool  `json:"secure_cookies"`
 	AdminListenAddr   string `json:"admin_listen_addr"`
 }
 
@@ -6745,6 +7373,10 @@ func mergeConfig(baseCfg *Config, fileCfg *rawFileConfig) {
 	if fileCfg.Auth.AllowRegistration != nil {
 		baseCfg.Auth.AllowRegistration = *fileCfg.Auth.AllowRegistration
 		log.Printf("[CONFIG] Auth.AllowRegistration from file: %v", *fileCfg.Auth.AllowRegistration)
+	}
+	if fileCfg.Auth.SecureCookies != nil {
+		baseCfg.Auth.SecureCookies = *fileCfg.Auth.SecureCookies
+		log.Printf("[CONFIG] Auth.SecureCookies from file: %v", *fileCfg.Auth.SecureCookies)
 	}
 	if fileCfg.Auth.AdminListenAddr != "" {
 		baseCfg.Auth.AdminListenAddr = fileCfg.Auth.AdminListenAddr
@@ -7398,11 +8030,20 @@ func main() {
 			c.JSON(200, info)
 		})
 
-		// Config
+		// Config (L6): intentionally the one ungated API route — the PWA and
+		// the login page must know whether auth is on and which sections
+		// exist before anyone signs in. Only booleans are exposed (never the
+		// real directory paths), and everything here is also inferable from
+		// 401/404 responses, so the exposure is bootstrap metadata, not
+		// secrets. Marked no-store so a shared cache never keeps a stale
+		// authEnabled=false after auth is turned on.
 		api.GET("/config", func(c *gin.Context) {
-			dirs := make(map[string]bool)
-			for k, v := range cfg.Directories {
-				dirs[k] = v != ""
+			c.Header("Cache-Control", "no-store")
+			// Restricted to the three known sections so a stray key added to
+			// Directories later can never leak through this public route.
+			dirs := map[string]bool{}
+			for _, section := range []string{SectionImages, SectionManga, SectionHManga} {
+				dirs[section] = cfg.Directories[section] != ""
 			}
 			c.JSON(200, gin.H{
 				"serverMode":  true,
@@ -8009,6 +8650,12 @@ func main() {
 		api.POST("/thumbnails/generate/*path", authCtx.adminGate(), func(c *gin.Context) {
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
 			section := c.DefaultQuery("section", SectionImages)
+			// M4: reject an unconfigured section up front rather than relying on
+			// the worker's "section not configured" error.
+			if _, ok := configuredSectionDir(cfg, section); !ok {
+				c.JSON(400, gin.H{"error": "Section not configured: " + section})
+				return
+			}
 
 			sanitizedPath, err := SanitizePath(relPath)
 			if err != nil {
@@ -8119,50 +8766,91 @@ func main() {
 				return
 			}
 
+			// M10: configMu only guards the pointer/config swap. Start() can
+			// block up to ~30s on the gotify health check and Stop() up to a
+			// few seconds; performing either while holding configMu stalls EVERY
+			// getCurrentConfig() reader — i.e. all API endpoints — for that
+			// window. This request may legitimately block (it is a synchronous
+			// toggle), but it must not take the whole server down with it.
 			configMu.Lock()
-			needSave := false
-			if req.Enabled {
-				// Start (or restart) gotify. Treat a present-but-not-ready
-				// notifier (e.g. a failed background Start()) as needing a
-				// fresh Start: stop the stale one first, then create+start.
-				if gotifyNotifier != nil && !gotifyNotifier.isReady() {
-					gotifyNotifier.Stop()
-					gotifyNotifier = nil
-				}
-				if gotifyNotifier == nil {
-					currentConfig.Gotify.Enabled = true
-					dataDir := currentConfig.Gotify.DataDir
-					if dataDir == "" {
-						dataDir = "./gotify-data"
-					}
-					trackerPath := filepath.Join(dataDir, "notified-chapters.json")
-					tracker := NewNotificationTracker(trackerPath)
-					n := NewGotifyNotifier(currentConfig.Gotify, tracker)
-					// Synchronous Start here (we hold configMu; the request blocks
-					// until gotify is ready or fails). Track via startDone for
-					// consistency so a subsequent Stop() waits if needed.
-					n.startDone.Add(1)
-					if err := n.Start(); err != nil {
-						n.startDone.Done()
-						log.Printf("[GOTIFY] Failed to start: %v", err)
-						configMu.Unlock()
-						c.JSON(500, gin.H{"error": "Failed to start Gotify: " + err.Error()})
-						return
-					}
-					n.startDone.Done()
-					gotifyNotifier = n
-					needSave = true
-					log.Printf("[GOTIFY] Started via API")
-				}
-			} else if !req.Enabled && gotifyNotifier != nil {
-				gotifyNotifier.Stop()
+			var stale *GotifyNotifier
+			startNeeded := false
+			stoppedExisting := false
+			gCfg := currentConfig.Gotify
+			switch {
+			case req.Enabled && gotifyNotifier != nil && !gotifyNotifier.isReady():
+				// Present but not ready (e.g. a failed background Start()):
+				// stop the stale notifier, then create + start a fresh one.
+				stale = gotifyNotifier
+				gotifyNotifier = nil
+				startNeeded = true
+			case req.Enabled && gotifyNotifier == nil:
+				startNeeded = true
+			case !req.Enabled && gotifyNotifier != nil:
+				stale = gotifyNotifier
 				gotifyNotifier = nil
 				currentConfig.Gotify.Enabled = false
-				needSave = true
-				log.Printf("[GOTIFY] Stopped via API")
+				stoppedExisting = true
+			}
+			if startNeeded {
+				currentConfig.Gotify.Enabled = true
+				gCfg = currentConfig.Gotify
+			}
+			enabledSnapshot := currentConfig.Gotify.Enabled
+			configMu.Unlock()
+
+			if stale != nil {
+				stale.Stop()
+				if stoppedExisting {
+					log.Printf("[GOTIFY] Stopped via API")
+				}
 			}
 
-			enabled := currentConfig.Gotify.Enabled
+			needSave := stoppedExisting
+			if startNeeded {
+				dataDir := gCfg.DataDir
+				if dataDir == "" {
+					dataDir = "./gotify-data"
+				}
+				trackerPath := filepath.Join(dataDir, "notified-chapters.json")
+				tracker := NewNotificationTracker(trackerPath)
+				n := NewGotifyNotifier(gCfg, tracker)
+				// Track via startDone so a concurrent Stop() (toggle-disable /
+				// shutdown) waits for Start() before touching n.cmd.
+				n.startDone.Add(1)
+				startErr := n.Start()
+				n.startDone.Done()
+				if startErr != nil {
+					log.Printf("[GOTIFY] Failed to start: %v", startErr)
+					configMu.Lock()
+					// Roll the optimistic enable back so the next toggle
+					// retries from a clean state.
+					if gotifyNotifier == nil {
+						currentConfig.Gotify.Enabled = false
+					}
+					enabledSnapshot = currentConfig.Gotify.Enabled
+					configMu.Unlock()
+					c.JSON(500, gin.H{"error": "Failed to start Gotify: " + startErr.Error()})
+					return
+				}
+				configMu.Lock()
+				if gotifyNotifier == nil {
+					gotifyNotifier = n
+				} else {
+					// Another toggle won the race; keep the winner and discard
+					// this notifier rather than leaking a second child process.
+					configMu.Unlock()
+					n.Stop()
+					configMu.Lock()
+				}
+				enabledSnapshot = currentConfig.Gotify.Enabled
+				configMu.Unlock()
+				needSave = true
+				log.Printf("[GOTIFY] Started via API")
+			}
+
+			configMu.Lock()
+			enabled := enabledSnapshot
 			running := gotifyNotifier != nil && gotifyNotifier.isReady()
 			configMu.Unlock()
 
@@ -8214,26 +8902,45 @@ func main() {
 		})
 
 		api.POST("/gotify/reset", authCtx.adminGate(), func(c *gin.Context) {
+			// M10: same reason as the toggle handler — Stop() and Start() can
+			// each block for seconds; they must not run under configMu, which
+			// every API endpoint's config read needs.
 			configMu.Lock()
-			if gotifyNotifier != nil {
-				gotifyNotifier.Stop()
-				gotifyNotifier = nil
-			}
+			old := gotifyNotifier
+			gotifyNotifier = nil
 			currentConfig.Gotify.Enabled = true
-			dataDir := currentConfig.Gotify.DataDir
+			gCfg := currentConfig.Gotify
+			configMu.Unlock()
+
+			if old != nil {
+				old.Stop()
+			}
+
+			dataDir := gCfg.DataDir
 			if dataDir == "" {
 				dataDir = "./gotify-data"
 			}
 			trackerPath := filepath.Join(dataDir, "notified-chapters.json")
 			tracker := NewNotificationTracker(trackerPath)
-			n := NewGotifyNotifier(currentConfig.Gotify, tracker)
-			if err := n.Start(); err != nil {
-				log.Printf("[GOTIFY] Failed to restart: %v", err)
-				configMu.Unlock()
-				c.JSON(500, gin.H{"error": "Failed to restart Gotify: " + err.Error()})
+			n := NewGotifyNotifier(gCfg, tracker)
+			n.startDone.Add(1)
+			startErr := n.Start()
+			n.startDone.Done()
+			if startErr != nil {
+				log.Printf("[GOTIFY] Failed to restart: %v", startErr)
+				c.JSON(500, gin.H{"error": "Failed to restart Gotify: " + startErr.Error()})
 				return
 			}
-			gotifyNotifier = n
+			configMu.Lock()
+			if gotifyNotifier == nil {
+				gotifyNotifier = n
+			} else {
+				// Another admin call published a notifier while we were
+				// starting; keep the winner and don't leak a second child.
+				configMu.Unlock()
+				n.Stop()
+				configMu.Lock()
+			}
 			cfg := currentConfig.Gotify
 			configMu.Unlock()
 
@@ -8495,6 +9202,13 @@ func main() {
 		api.GET("/thumbnail/*path", authCtx.mediaGate(), func(c *gin.Context) {
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
 			section := c.DefaultQuery("section", SectionImages)
+			// M4: fail closed if the resolved section has no library root (see
+			// configuredSectionDir) — otherwise every Join below is CWD-relative.
+			sectionRoot, ok := configuredSectionDir(cfg, section)
+			if !ok {
+				c.JSON(400, gin.H{"error": "Section not configured: " + section})
+				return
+			}
 			cacheControl := authCtx.mediaCacheControl(section)
 
 			debugLog("[API] /api/thumbnail/%s called from %s", relPath, c.ClientIP())
@@ -8527,7 +9241,7 @@ func main() {
 			bucket := 0
 
 			// Check cache first (fast path)
-			cachePath, _, cacheHit := thumbnailPool.CheckCache(sanitizedPath, bucket)
+			cachePath, _, cacheHit := thumbnailPool.CheckCache(section, sanitizedPath, bucket)
 			if cacheHit {
 				debugLog("Thumbnail cache hit: %s", sanitizedPath)
 				c.Header("X-Cache", "HIT")
@@ -8559,9 +9273,9 @@ func main() {
 			// when the first attempt ran) heal on the next view: a
 			// successful retry writes the real thumb and removes the
 			// placeholder.
-			if thumbnailPool.isPlaceholderCached(sanitizedPath) {
-				placeholderPath := thumbnailPool.placeholderCachePath(sanitizedPath)
-				if _, err := os.Stat(filepath.Join(cfg.Directories[section], sanitizedPath)); err == nil {
+			if thumbnailPool.isPlaceholderCached(section, sanitizedPath) {
+				placeholderPath := thumbnailPool.placeholderCachePath(section, sanitizedPath)
+				if _, err := os.Stat(filepath.Join(sectionRoot, sanitizedPath)); err == nil {
 					// For h-manga, always submit a thumbnail generation job 
 					// to ensure proper thumbnails even when placeholders exist
 					if section != SectionHManga {
@@ -8622,7 +9336,7 @@ func main() {
 					case <-deadline:
 						break poll
 					case <-tick.C:
-						if cachePath, _, cacheHit := thumbnailPool.CheckCache(sanitizedPath, bucket); cacheHit {
+						if cachePath, _, cacheHit := thumbnailPool.CheckCache(section, sanitizedPath, bucket); cacheHit {
 							servedPath = cachePath
 							break poll
 						}
@@ -8678,7 +9392,7 @@ func main() {
 			// For HEAD requests, just return headers without body
 			// Parse same parameters as GET
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
-			_ = c.DefaultQuery("section", SectionImages)
+			section := c.DefaultQuery("section", SectionImages)
 			width, _ := strconv.Atoi(c.DefaultQuery("width", "0"))
 			height, _ := strconv.Atoi(c.DefaultQuery("height", "0"))
 			dpr, _ := strconv.ParseFloat(c.DefaultQuery("dpr", "1.0"), 64)
@@ -8706,7 +9420,7 @@ func main() {
 				return
 			}
 
-			cachePath, actualBucket, cacheHit := thumbnailPool.CheckCache(sanitizedPath, bucket)
+			cachePath, actualBucket, cacheHit := thumbnailPool.CheckCache(section, sanitizedPath, bucket)
 			if cacheHit {
 				if info, err := os.Stat(cachePath); err == nil {
 					c.Header("Content-Type", "image/jpeg")
@@ -8723,7 +9437,7 @@ func main() {
 
 		// Media streaming with security validation and mobile preloading
 		// Supports nocache=1 for memory-only responsive images (used by modal)
-		api.GET("/media/*path", authCtx.mediaGate(), func(c *gin.Context) {
+		api.GET("/media/*path", authCtx.mediaGate(), MediaSafetyHeaders(), func(c *gin.Context) {
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
 			section := c.DefaultQuery("section", SectionImages)
 
@@ -8860,7 +9574,7 @@ func main() {
 			isMangaLikeSection := section == SectionManga || section == SectionHManga
 			if bucket > 0 && !fullSize && !isMangaLikeSection && !isVideoMedia && !isAnimatedFormat {
 				// Check for cached responsive version using thumbnail pool
-				cachePath, actualBucket, cacheHit := thumbnailPool.CheckCache(sanitizedPath, bucket)
+				cachePath, actualBucket, cacheHit := thumbnailPool.CheckCache(section, sanitizedPath, bucket)
 				if cacheHit {
 					if cacheInfo, err := os.Stat(cachePath); err == nil {
 						c.Header("Content-Length", strconv.FormatInt(cacheInfo.Size(), 10))
@@ -8931,9 +9645,15 @@ func main() {
 		})
 
 		// HEAD handler for /api/media - returns headers without body for preloading
-		api.HEAD("/media/*path", authCtx.mediaGate(), func(c *gin.Context) {
+		api.HEAD("/media/*path", authCtx.mediaGate(), MediaSafetyHeaders(), func(c *gin.Context) {
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
 			section := c.DefaultQuery("section", SectionImages)
+			// M4: mirror the GET /media guard — an unconfigured default section
+			// would make the Join below CWD-relative.
+			if _, ok := configuredSectionDir(cfg, section); !ok {
+				c.JSON(400, gin.H{"error": "Section not configured: " + section})
+				return
+			}
 			// No Cache-Control header here: HEAD bodies are empty, and the
 			// gating decision was already made by mediaGate.
 
@@ -9046,7 +9766,7 @@ func main() {
 			}
 
 			// Check for cached responsive version
-			cachePath, actualBucket, cacheHit := thumbnailPool.CheckCache(sanitizedPath, bucket)
+			cachePath, actualBucket, cacheHit := thumbnailPool.CheckCache(section, sanitizedPath, bucket)
 			if cacheHit {
 				if cacheInfo, err := os.Stat(cachePath); err == nil {
 					c.Header("Content-Type", contentType)

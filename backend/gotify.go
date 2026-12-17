@@ -58,12 +58,19 @@ type NewArchive struct {
 }
 
 type GotifyNotifier struct {
+	// stateMu guards config, appToken and baseURL (M7). UpdateConfig writes
+	// them from the admin API while scan/notification goroutines read them;
+	// without synchronization that is a data race on multi-word values
+	// (string headers, ints), not merely a stale read. Readers take a
+	// snapshot with loadState(); writers publish a whole snapshot with
+	// storeState(), so a reader never sees half a config update.
+	stateMu  sync.RWMutex
 	config   GotifyConfig
 	appToken string
+	baseURL  string
 	cooldown sync.Map
 	cmd      *exec.Cmd
 	cmdMu    sync.Mutex // guards cmd (set in Start, read/signaled/niled in Stop)
-	baseURL  string
 	tracker  *NotificationTracker
 	// ready is 1 once Start() has completed successfully (gotify process up,
 	// health check passed, app token resolved). Notification paths check this
@@ -76,6 +83,50 @@ type GotifyNotifier struct {
 	// stop/replace the notifier (toggle-disable, shutdown) can wait for Start
 	// to finish before touching n.cmd, avoiding a Start/Stop race on n.cmd.
 	startDone sync.WaitGroup
+}
+
+// gotifyState is an immutable snapshot of the notifier's mutable fields. Read
+// paths call loadState() once per operation and work from the copy.
+type gotifyState struct {
+	config   GotifyConfig
+	appToken string
+	baseURL  string
+}
+
+func (n *GotifyNotifier) loadState() gotifyState {
+	n.stateMu.RLock()
+	defer n.stateMu.RUnlock()
+	return gotifyState{config: n.config, appToken: n.appToken, baseURL: n.baseURL}
+}
+
+func (n *GotifyNotifier) storeState(st gotifyState) {
+	n.stateMu.Lock()
+	n.config = st.config
+	n.appToken = st.appToken
+	n.baseURL = st.baseURL
+	n.stateMu.Unlock()
+}
+
+// persistAppToken stores a freshly created app token in the live config so a
+// restart doesn't orphan the old gotify app and create a duplicate. configMu
+// covers the field write only — saveConfig takes the same lock itself, so it
+// must be called after releasing it.
+func (n *GotifyNotifier) persistAppToken(token string, retry bool) {
+	if currentConfig == nil {
+		return
+	}
+	configMu.Lock()
+	currentConfig.Gotify.AppToken = token
+	configMu.Unlock()
+	if err := saveConfig(); err != nil {
+		log.Printf("[GOTIFY] Warning: failed to save app token to config: %v — token is in-memory only", err)
+		if retry {
+			time.Sleep(2 * time.Second)
+			if err := saveConfig(); err != nil {
+				log.Printf("[GOTIFY] Warning: app token save retry also failed: %v — token is in-memory only and will be lost on restart", err)
+			}
+		}
+	}
 }
 
 // isReady reports whether Start() has completed successfully. Safe to call
@@ -106,54 +157,56 @@ func NewGotifyNotifier(cfg GotifyConfig, tracker *NotificationTracker) *GotifyNo
 }
 
 func (n *GotifyNotifier) IsEnabled() bool {
-	return n.config.Enabled
+	return n.loadState().config.Enabled
 }
 
 func (n *GotifyNotifier) Start() error {
-	if !n.config.Enabled {
+	// M7: work from one snapshot and publish whole-snapshot updates, so a
+	// notification fired while Start() is running can never observe half a
+	// config (e.g. a token for a base URL that has already changed).
+	st := n.loadState()
+	if !st.config.Enabled {
 		return nil
 	}
 
 	// External-server mode: never spawn a child. Health-check the configured
 	// URL, then resolve the app token exactly like the bundled flow does.
-	if n.config.ServerURL != "" {
-		url := strings.TrimRight(n.config.ServerURL, "/")
+	if st.config.ServerURL != "" {
+		url := strings.TrimRight(st.config.ServerURL, "/")
 		if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
 			return fmt.Errorf("gotify server_url must start with http:// or https://: %s", url)
 		}
-		n.baseURL = url
+		st.baseURL = url
+		n.storeState(st)
 		log.Printf("[GOTIFY] External server mode: %s", url)
 		if err := n.healthCheck(); err != nil {
 			return fmt.Errorf("external gotify server unreachable: %w", err)
 		}
-		if n.config.AppToken == "" {
+		if st.config.AppToken == "" {
 			token, err := n.createApp()
 			if err != nil {
 				return fmt.Errorf("could not create app on external gotify (check admin_user/admin_pass): %w", err)
 			}
-			n.appToken = token
-			n.config.AppToken = token
-			log.Printf("[GOTIFY] Created app token on external server: %s â€” persisting to config", token)
-			if currentConfig != nil {
-				currentConfig.Gotify.AppToken = token
-				if err := saveConfig(); err != nil {
-					log.Printf("[GOTIFY] Warning: failed to save app token to config: %v â€” token is in-memory only", err)
-				}
-			}
+			st.appToken = token
+			st.config.AppToken = token
+			n.storeState(st)
+			log.Printf("[GOTIFY] Created app token on external server: %s — persisting to config", redactSecret(token))
+			n.persistAppToken(token, false)
 		} else {
 			// Configured token: no side-effect-free validation route exists
 			// (app tokens only authenticate /message, and probing it creates
-			// a message). Validate lazily â€” sendNotification detects a
+			// a message). Validate lazily — sendNotification detects a
 			// 401/403 (stale token: fresh server or wiped data dir) and
 			// re-creates the app via admin credentials once, in-band.
-			n.appToken = n.config.AppToken
+			st.appToken = st.config.AppToken
+			n.storeState(st)
 			log.Printf("[GOTIFY] Using configured app token")
 		}
 		atomic.StoreUint32(&n.ready, 1)
 		return nil
 	}
 
-	binaryPath := n.config.BinaryPath
+	binaryPath := st.config.BinaryPath
 	if binaryPath == "" {
 		binaryPath = "./tools/gotify-server.exe"
 	}
@@ -165,7 +218,7 @@ func (n *GotifyNotifier) Start() error {
 	// of the confusing exec error later.
 	if runtime.GOOS != "windows" {
 		return fmt.Errorf(
-			"bundled gotify child process is not supported on %s â€” set gotify.server_url in config to point at an external gotify server (e.g. its own container)",
+			"bundled gotify child process is not supported on %s — set gotify.server_url in config to point at an external gotify server (e.g. its own container)",
 			runtime.GOOS)
 	}
 
@@ -178,7 +231,7 @@ func (n *GotifyNotifier) Start() error {
 		return fmt.Errorf("gotify binary not found at %s: %w", absPath, err)
 	}
 
-	dataDir := n.config.DataDir
+	dataDir := st.config.DataDir
 	if dataDir == "" {
 		dataDir = "./gotify-data"
 	}
@@ -190,16 +243,16 @@ func (n *GotifyNotifier) Start() error {
 		return fmt.Errorf("failed to create gotify data dir: %w", err)
 	}
 
-	port := n.config.Port
+	port := st.config.Port
 	if port == 0 {
 		port = 8180
 	}
 
-	adminUser := n.config.AdminUser
+	adminUser := st.config.AdminUser
 	if adminUser == "" {
 		adminUser = "admin"
 	}
-	adminPass := n.config.AdminPass
+	adminPass := st.config.AdminPass
 	if adminPass == "" {
 		adminPass = "admin"
 	}
@@ -242,37 +295,29 @@ func (n *GotifyNotifier) Start() error {
 	if err := n.healthCheck(); err != nil {
 		// Clean up the child WITHOUT calling Stop(): Stop() does startDone.Wait(),
 		// but we're running inside Start() which is being awaited on startDone
-		// by the background goroutine â€” calling Stop() here would self-deadlock.
+		// by the background goroutine — calling Stop() here would self-deadlock.
 		// stopChild() does the signal/kill/wait without the WaitGroup wait.
 		n.stopChild()
 		return fmt.Errorf("gotify health check failed: %w", err)
 	}
 	log.Printf("[GOTIFY] Server is ready")
 
-	if n.config.AppToken == "" {
+	if st.config.AppToken == "" {
 		token, err := n.createApp()
 		if err != nil {
 			log.Printf("[GOTIFY] Warning: failed to create app: %v", err)
 		} else {
-			n.appToken = token
-			n.config.AppToken = token
-			log.Printf("[GOTIFY] Created app token: %s â€” persisting to config", token)
+			st.appToken = token
+			st.config.AppToken = token
+			n.storeState(st)
+			log.Printf("[GOTIFY] Created app token: %s — persisting to config", redactSecret(token))
 			// Persist the new token to config so we don't create a duplicate
 			// app on restart. If the save fails the token is still kept in
 			// memory and used for this session; retry once after a short delay
 			// in case the failure was transient (e.g. a brief disk error).
 			// Without persistence, a restart would orphan the gotify app and
 			// create a duplicate on the next Start().
-			if currentConfig != nil {
-				currentConfig.Gotify.AppToken = token
-				if err := saveConfig(); err != nil {
-					log.Printf("[GOTIFY] Warning: failed to save app token to config: %v â€” retrying once", err)
-					time.Sleep(2 * time.Second)
-					if err := saveConfig(); err != nil {
-						log.Printf("[GOTIFY] Warning: app token save retry also failed: %v â€” token is in-memory only and will be lost on restart", err)
-					}
-				}
-			}
+			n.persistAppToken(token, true)
 		}
 	} else {
 		// Use the stored token directly. Validation is lazy: if the stored
@@ -280,13 +325,14 @@ func (n *GotifyNotifier) Start() error {
 		// sendNotification will return 401/403 and log the failure per-request,
 		// at which point the user can trigger a reset via the API. We don't
 		// probe gotify here because there's no side-effect-free app-token-
-		// authenticated GET route â€” /message is POST-only (it creates
+		// authenticated GET route — /message is POST-only (it creates
 		// messages), so probing it would either 404 (always "invalid") or
 		// create a spurious notification. Eager validation that always fails
 		// would recreate the app on EVERY restart, orphaning the old one and
-		// accumulating duplicates â€” the exact bug the token persistence above
+		// accumulating duplicates — the exact bug the token persistence above
 		// exists to prevent.
-		n.appToken = n.config.AppToken
+		st.appToken = st.config.AppToken
+		n.storeState(st)
 		log.Printf("[GOTIFY] Using configured app token")
 	}
 
@@ -297,13 +343,19 @@ func (n *GotifyNotifier) Start() error {
 }
 
 func (n *GotifyNotifier) UpdateConfig(cfg GotifyConfig) {
-	n.config = cfg
+	// M7: publish the new config/baseURL as one snapshot. appToken is
+	// deliberately left alone — the running token remains valid, and a
+	// concurrent notification can never see the new URL with the old token or
+	// vice versa.
+	st := n.loadState()
+	st.config = cfg
 	// External mode: honor a changed server_url.
 	if cfg.ServerURL != "" {
-		n.baseURL = strings.TrimRight(cfg.ServerURL, "/")
+		st.baseURL = strings.TrimRight(cfg.ServerURL, "/")
 	} else if cfg.Port != 0 {
-		n.baseURL = fmt.Sprintf("http://localhost:%d", cfg.Port)
+		st.baseURL = fmt.Sprintf("http://localhost:%d", cfg.Port)
 	}
+	n.storeState(st)
 	// If the data dir changed, recompute the notified-chapters path and reload
 	// the persisted set from the new location so notifications aren't re-sent
 	// for chapters the old install already pushed.
@@ -321,7 +373,7 @@ func (n *GotifyNotifier) UpdateConfig(cfg GotifyConfig) {
 // startDone â€” calling Stop() there would self-deadlock on startDone.Wait()).
 func (n *GotifyNotifier) stopChild() {
 	// External-server mode: nothing to stop (no child process was spawned).
-	if n.config.ServerURL != "" {
+	if n.loadState().config.ServerURL != "" {
 		atomic.StoreUint32(&n.ready, 0)
 		return
 	}
@@ -362,6 +414,18 @@ func (n *GotifyNotifier) stopChild() {
 		case <-time.After(waitTimeout):
 			log.Printf("[GOTIFY] Force killing server after timeout")
 			cmd.Process.Kill()
+			// L13: give the reaper one more bounded window and SAY so if the
+			// child never exits. The `done` channel is buffered, so the
+			// goroutine itself can't block forever on the send — but if the
+			// child is stuck in an uninterruptible state, cmd.Wait() never
+			// returns and that goroutine is permanently leaked. Nothing more
+			// can be done from userspace; the warning makes it visible.
+			select {
+			case <-done:
+				log.Printf("[GOTIFY] Server stopped after force kill")
+			case <-time.After(5 * time.Second):
+				log.Printf("[GOTIFY] Warning: gotify child did not reap after force kill — its Wait goroutine is leaked until the process exits")
+			}
 		}
 		n.cmdMu.Lock()
 		n.cmd = nil
@@ -383,24 +447,42 @@ func (n *GotifyNotifier) Stop() {
 }
 
 func (n *GotifyNotifier) healthCheck() error {
+	// M7: one snapshot for the whole probe loop, so a concurrent admin config
+	// edit can't change the URL we are polling halfway through the retries.
+	st := n.loadState()
+	baseURL := st.baseURL
+	external := st.config.ServerURL != ""
+
 	client := &http.Client{Timeout: 2 * time.Second}
 	maxAttempts := 30
+	lastStatus := 0
 	for i := 0; i < maxAttempts; i++ {
-		resp, err := client.Get(n.baseURL + "/health")
+		resp, err := client.Get(baseURL + "/health")
 		if err == nil {
+			lastStatus = resp.StatusCode
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return nil
 			}
+		} else {
+			lastStatus = 0
 		}
-		// External servers are usually already up â€” fail fast instead of
+		// External servers are usually already up — fail fast instead of
 		// waiting the full 30s retry window when the URL is simply wrong.
-		if n.config.ServerURL != "" && i == 0 && err != nil {
+		if external && i == 0 && err != nil {
 			break
+		}
+		// L13: the fail-fast above only covered connect errors, so a reachable
+		// host that is not gotify (404, an HTML landing page, a 502 from a
+		// proxy) burned the entire 30s window on EVERY Start. For external
+		// mode, allow a few short retries (covers a cold gotify behind a
+		// proxy) and then give up with an actionable message.
+		if external && i >= 2 {
+			return fmt.Errorf("external gotify at %s is not healthy after %d attempts (last status %d)", baseURL, i+1, lastStatus)
 		}
 		time.Sleep(1 * time.Second)
 	}
-	return fmt.Errorf("gotify did not become ready at %s after %d attempts", n.baseURL, maxAttempts)
+	return fmt.Errorf("gotify did not become ready at %s after %d attempts", baseURL, maxAttempts)
 }
 
 // validateAppToken is intentionally NOT implemented: gotify app tokens only
@@ -408,15 +490,33 @@ func (n *GotifyNotifier) healthCheck() error {
 // probe route. Stale tokens are detected by postMessage's 401/403 and
 // recovered in-band by sendNotification's re-create-and-retry path.
 
+// redactSecret keeps just enough of a secret to correlate it in the logs
+// without exposing it. server*.log and the in-memory ring buffer are
+// routinely pasted into bug reports (and the admin console shows them to
+// any signed-in admin), so full app tokens must never be logged (M8).
+func redactSecret(s string) string {
+	if s == "" {
+		return "<empty>"
+	}
+	if len(s) <= 6 {
+		return "•••" + s[len(s)-2:]
+	}
+	return s[:4] + "…" + fmt.Sprintf("(len %d)", len(s))
+}
+
 func (n *GotifyNotifier) createApp() (string, error) {
-	adminUser := n.config.AdminUser
+	// M7: snapshot so the credentials and the URL they are sent to come from
+	// the same config generation.
+	st := n.loadState()
+	adminUser := st.config.AdminUser
 	if adminUser == "" {
 		adminUser = "admin"
 	}
-	adminPass := n.config.AdminPass
+	adminPass := st.config.AdminPass
 	if adminPass == "" {
 		adminPass = "admin"
 	}
+	baseURL := st.baseURL
 
 	auth := base64.StdEncoding.EncodeToString([]byte(adminUser + ":" + adminPass))
 
@@ -430,7 +530,7 @@ func (n *GotifyNotifier) createApp() (string, error) {
 	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("POST", n.baseURL+"/application", bytes.NewReader(jsonBody))
+	req, err := http.NewRequest("POST", baseURL+"/application", bytes.NewReader(jsonBody))
 	if err != nil {
 		return "", fmt.Errorf("create app request: %w", err)
 	}
@@ -462,16 +562,19 @@ func (n *GotifyNotifier) createApp() (string, error) {
 }
 
 func (n *GotifyNotifier) Notify(manga, chapter, section string) bool {
-	if !n.config.Enabled || n.appToken == "" {
-		log.Printf("[GOTIFY] Notify skipped: enabled=%v, token=%v", n.config.Enabled, n.appToken != "")
+	// M7: snapshot the config once per notification so the enabled check, the
+	// cooldown, the token and the priority all come from one generation.
+	st := n.loadState()
+	if !st.config.Enabled || st.appToken == "" {
+		log.Printf("[GOTIFY] Notify skipped: enabled=%v, token=%v", st.config.Enabled, st.appToken != "")
 		return false
 	}
 
 	key := fmt.Sprintf("%s|%s", section, manga)
 	if last, ok := n.cooldown.Load(key); ok {
 		entry := last.(cooldownEntry)
-		cooldownDur := time.Duration(n.config.CooldownSec) * time.Second
-		if n.config.CooldownSec == 0 {
+		cooldownDur := time.Duration(st.config.CooldownSec) * time.Second
+		if st.config.CooldownSec == 0 {
 			cooldownDur = 3600 * time.Second
 		}
 		if time.Since(entry.lastSent) < cooldownDur {
@@ -482,7 +585,7 @@ func (n *GotifyNotifier) Notify(manga, chapter, section string) bool {
 
 	title := fmt.Sprintf("New Chapter: %s", manga)
 	message := fmt.Sprintf("Chapter \"%s\" has been added to %s", chapter, section)
-	err := n.sendNotification(title, message, n.config.DefaultPriority)
+	err := n.sendNotification(title, message, st.config.DefaultPriority)
 	if err != nil {
 		log.Printf("[GOTIFY] Notify failed for %s chapter %q: %v â€” not marking as notified, will retry", manga, chapter, err)
 		return false
@@ -502,16 +605,17 @@ func (n *GotifyNotifier) NotifyBatch(manga, section string, chapters []string) b
 		// will be picked up on the next scan once ready.
 		return false
 	}
-	if !n.config.Enabled || n.appToken == "" {
-		log.Printf("[GOTIFY] NotifyBatch skipped: enabled=%v, token=%v", n.config.Enabled, n.appToken != "")
+	st := n.loadState() // M7: one snapshot for the whole notification
+	if !st.config.Enabled || st.appToken == "" {
+		log.Printf("[GOTIFY] NotifyBatch skipped: enabled=%v, token=%v", st.config.Enabled, st.appToken != "")
 		return false
 	}
 
 	key := fmt.Sprintf("%s|%s", section, manga)
 	if last, ok := n.cooldown.Load(key); ok {
 		entry := last.(cooldownEntry)
-		cooldownDur := time.Duration(n.config.CooldownSec) * time.Second
-		if n.config.CooldownSec == 0 {
+		cooldownDur := time.Duration(st.config.CooldownSec) * time.Second
+		if st.config.CooldownSec == 0 {
 			cooldownDur = 3600 * time.Second
 		}
 		if time.Since(entry.lastSent) < cooldownDur {
@@ -528,7 +632,7 @@ func (n *GotifyNotifier) NotifyBatch(manga, section string, chapters []string) b
 		message = fmt.Sprintf("%d new chapters added to %s", len(chapters), section)
 	}
 
-	err := n.sendNotification(title, message, n.config.DefaultPriority)
+	err := n.sendNotification(title, message, st.config.DefaultPriority)
 	if err != nil {
 		log.Printf("[GOTIFY] NotifyBatch failed for %s (%d chapters): %v â€” not marking as notified, will retry", manga, len(chapters), err)
 		return false
@@ -555,8 +659,9 @@ func (n *GotifyNotifier) NotifyArchiveBatch(artist, section string, archives []s
 	if !n.isReady() {
 		return false
 	}
-	if !n.config.Enabled || n.appToken == "" {
-		log.Printf("[GOTIFY] NotifyArchiveBatch skipped: enabled=%v, token=%v", n.config.Enabled, n.appToken != "")
+	st := n.loadState() // M7: one snapshot for the whole notification
+	if !st.config.Enabled || st.appToken == "" {
+		log.Printf("[GOTIFY] NotifyArchiveBatch skipped: enabled=%v, token=%v", st.config.Enabled, st.appToken != "")
 		return false
 	}
 	if len(archives) == 0 {
@@ -566,8 +671,8 @@ func (n *GotifyNotifier) NotifyArchiveBatch(artist, section string, archives []s
 	key := fmt.Sprintf("%s|archive|%s", section, artist)
 	if last, ok := n.cooldown.Load(key); ok {
 		entry := last.(cooldownEntry)
-		cooldownDur := time.Duration(n.config.CooldownSec) * time.Second
-		if n.config.CooldownSec == 0 {
+		cooldownDur := time.Duration(st.config.CooldownSec) * time.Second
+		if st.config.CooldownSec == 0 {
 			cooldownDur = 3600 * time.Second
 		}
 		if time.Since(entry.lastSent) < cooldownDur {
@@ -584,7 +689,7 @@ func (n *GotifyNotifier) NotifyArchiveBatch(artist, section string, archives []s
 		message = fmt.Sprintf("%d new archives have been added to artist %q in %s", len(archives), artist, section)
 	}
 
-	err := n.sendNotification(title, message, n.config.DefaultPriority)
+	err := n.sendNotification(title, message, st.config.DefaultPriority)
 	if err != nil {
 		log.Printf("[GOTIFY] NotifyArchiveBatch failed for artist=%s (%d archives): %v â€” not marking as notified, will retry", artist, len(archives), err)
 		return false
@@ -606,21 +711,18 @@ func (n *GotifyNotifier) sendNotification(title, message string, priority int) e
 	if err == nil {
 		return nil
 	}
-	if n.config.ServerURL != "" && n.adminRecreateEnabled() && isAuthFailure(err) {
-		log.Printf("[GOTIFY] Token rejected by external server (%v) â€” recreating app via admin credentials", err)
+	st := n.loadState() // M7
+	if st.config.ServerURL != "" && n.adminRecreateEnabled() && isAuthFailure(err) {
+		log.Printf("[GOTIFY] Token rejected by external server (%v) — recreating app via admin credentials", err)
 		token, createErr := n.createApp()
 		if createErr != nil {
 			return fmt.Errorf("token invalid and app re-create failed: %w", createErr)
 		}
-		n.appToken = token
-		n.config.AppToken = token
-		log.Printf("[GOTIFY] Created replacement app token: %s â€” persisting to config", token)
-		if currentConfig != nil {
-			currentConfig.Gotify.AppToken = token
-			if err := saveConfig(); err != nil {
-				log.Printf("[GOTIFY] Warning: failed to save app token to config: %v â€” token is in-memory only and will be lost on restart", err)
-			}
-		}
+		st.appToken = token
+		st.config.AppToken = token
+		n.storeState(st)
+		log.Printf("[GOTIFY] Created replacement app token: %s — persisting to config", redactSecret(token))
+		n.persistAppToken(token, false)
 		// Retry the original send once with the fresh token.
 		_, err = n.postMessage(title, message, priority)
 		if err != nil {
@@ -635,7 +737,8 @@ func (n *GotifyNotifier) sendNotification(title, message string, priority int) e
 // admin credentials (always configured in practice) and external mode (for
 // the bundled server the token lifecycle is already self-healing via reset).
 func (n *GotifyNotifier) adminRecreateEnabled() bool {
-	return n.config.ServerURL != "" && (n.config.AdminUser != "" || n.config.AdminPass != "")
+	st := n.loadState() // M7
+	return st.config.ServerURL != "" && (st.config.AdminUser != "" || st.config.AdminPass != "")
 }
 
 // isAuthFailure reports whether a postMessage error is an auth rejection
@@ -645,7 +748,10 @@ func isAuthFailure(err error) bool {
 }
 
 func (n *GotifyNotifier) postMessage(title, message string, priority int) (map[string]interface{}, error) {
-	if n.appToken == "" {
+	// M7: the token and base URL must come from the same snapshot, otherwise a
+	// concurrent config edit can send a valid token to the wrong host.
+	st := n.loadState()
+	if st.appToken == "" {
 		return nil, fmt.Errorf("no app token configured")
 	}
 
@@ -669,7 +775,7 @@ func (n *GotifyNotifier) postMessage(title, message string, priority int) (map[s
 	}
 
 	client := &http.Client{Timeout: 10 * time.Second}
-	req, err := http.NewRequest("POST", n.baseURL+"/message?token="+n.appToken, bytes.NewReader(jsonBody))
+	req, err := http.NewRequest("POST", st.baseURL+"/message?token="+st.appToken, bytes.NewReader(jsonBody))
 	if err != nil {
 		return nil, fmt.Errorf("create notification request: %w", err)
 	}

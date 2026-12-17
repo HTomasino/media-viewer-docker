@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -31,6 +32,10 @@ type AuthConfig struct {
 	Enabled           bool   `json:"enabled"`
 	AllowRegistration bool   `json:"allow_registration"`
 	AdminListenAddr   string `json:"admin_listen_addr"`
+	// SecureCookies marks the session cookie Secure (L12). Leave false on
+	// plain-HTTP LAN deployments (the cookie would never be sent); set true
+	// when the server or a reverse proxy terminates TLS.
+	SecureCookies bool `json:"secure_cookies"`
 }
 
 // userRecord is one entry in the encrypted users store.
@@ -41,7 +46,58 @@ type userRecord struct {
 	Created    int64  `json:"created"`
 }
 
-// users.json on disk is `{"secret": <32B>, "nonce": <12B>, "data": <GCM ciphertext of users map>}`.
+// users.json on disk has one of two shapes:
+//
+//	legacy     {"secret": <32B>, "nonce": <12B>, "data": <GCM ciphertext>}
+//	external   {"kdf": "env", "salt": <16B>, "nonce": <12B>, "data": <GCM ciphertext>}
+//
+// H8: the legacy shape stores the AES key in the same file as the ciphertext it
+// protects, so the "encrypted store" provided zero confidentiality — anyone who
+// could read users.json recovered every argon2 hash (and could then crack them
+// offline) and could also forge session cookies, since the HMAC key is the same
+// secret. A self-contained file on one host cannot be a confidentiality
+// boundary, so the honest fix moves the key OUT of the file: set
+// MV_STORE_SECRET (or MV_STORE_SECRET_FILE pointing at a file, e.g. a Docker
+// secret) and the store key is derived from that value plus a per-file salt and
+// is never written to disk. Without the env var the legacy behaviour is kept so
+// existing installs continue to work — it is obfuscation only, and the startup
+// log now says so instead of claiming "encrypted".
+const (
+	envStoreSecret     = "MV_STORE_SECRET"
+	envStoreSecretFile = "MV_STORE_SECRET_FILE"
+	storeKDFEnv        = "env"
+	storeSaltSize      = 16
+)
+
+// storeSecretFromEnv returns the externally supplied store secret, or nil when
+// none is configured (legacy mode). MV_STORE_SECRET_FILE wins so a mounted
+// secret file can be used instead of putting the value in the environment.
+func storeSecretFromEnv() ([]byte, error) {
+	if p := os.Getenv(envStoreSecretFile); p != "" {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return nil, fmt.Errorf("reading %s: %w", envStoreSecretFile, err)
+		}
+		return []byte(strings.TrimRight(string(b), "\r\n")), nil
+	}
+	if v := os.Getenv(envStoreSecret); v != "" {
+		return []byte(v), nil
+	}
+	return nil, nil
+}
+
+// deriveStoreKey turns the external secret + per-file salt into the 32-byte
+// store key. The salt is not secret (it lives in the file); it binds the key to
+// this particular store and keeps two installs sharing one secret from producing
+// identical ciphertexts.
+func deriveStoreKey(storeSecret, salt []byte) []byte {
+	h := sha256.New()
+	h.Write([]byte("media-viewer-store-v1|"))
+	h.Write(storeSecret)
+	h.Write([]byte("|"))
+	h.Write(salt)
+	return h.Sum(nil)
+}
 
 const (
 	sessionCookieName = "mv_session"
@@ -53,9 +109,18 @@ const (
 // for both store encryption (AES-256-GCM key) and session HMAC signing.
 type authStore struct {
 	path   string
-	secret []byte // 32 random bytes, persisted inside the encrypted file
-	users  map[string]*userRecord
-	mu     sync.RWMutex
+	secret []byte // 32-byte store key: read from the file (legacy) or derived (external)
+	// salt is the KDF salt for external-key mode; nil in legacy mode.
+	salt []byte
+	// external is true when the store key comes from MV_STORE_SECRET[_FILE]
+	// rather than from the file itself, and controls the shape persist() writes.
+	external bool
+	// needsRewrite is set when an inline-key file was loaded while an external
+	// secret is configured: the next persist converts the file to external-key
+	// form (H8 migration), after newAuthStore backs the original up.
+	needsRewrite bool
+	users        map[string]*userRecord
+	mu           sync.RWMutex
 }
 
 // newAuthStore resolves the users.json location: MV_USERS_DIR env override
@@ -76,9 +141,34 @@ func newAuthStore(configDir string) (*authStore, error) {
 	}
 	s := &authStore{path: filepath.Join(storeDir, "users.json")}
 
+	// H8: decide up front whether the store key lives outside the file.
+	extSecret, err := storeSecretFromEnv()
+	if err != nil {
+		return nil, err
+	}
+	s.external = len(extSecret) > 0
+	if s.external {
+		log.Printf("[AUTH] Store key from %s/%s (users.json will NOT contain the key)", envStoreSecretFile, envStoreSecret)
+	}
+
 	if data, err := os.ReadFile(s.path); err == nil {
-		if err := s.load(data); err != nil {
+		if err := s.load(data, extSecret); err != nil {
 			return nil, fmt.Errorf("loading users store: %w", err)
+		}
+		if s.needsRewrite {
+			// Back the inline-key file up before converting it: with an
+			// external key in place, a later removal of MV_STORE_SECRET can no
+			// longer decrypt the converted file (it fails closed), so the
+			// original is the only way back.
+			backup := s.path + ".pre-external-key"
+			if err := os.WriteFile(backup, data, 0600); err != nil {
+				log.Printf("[AUTH] WARNING: could not back up users.json to %s before migrating to external-key form: %v", backup, err)
+			}
+			if err := s.persist(); err != nil {
+				return nil, fmt.Errorf("migrating users store to external key: %w", err)
+			}
+			s.needsRewrite = false
+			log.Printf("[AUTH] Migrated users store to external-key form (key no longer stored in %s); signed-out sessions must re-login. Pre-migration copy: %s", s.path, backup)
 		}
 		return s, nil
 	} else if !os.IsNotExist(err) {
@@ -87,33 +177,87 @@ func newAuthStore(configDir string) (*authStore, error) {
 		return nil, fmt.Errorf("reading users store: %w", err)
 	}
 
-	// First run: generate secret and start with an empty store.
-	secret := make([]byte, 32)
-	if _, err := rand.Read(secret); err != nil {
-		return nil, err
+	// First run: build the store key and start with an empty store.
+	if s.external {
+		s.salt = make([]byte, storeSaltSize)
+		if _, err := rand.Read(s.salt); err != nil {
+			return nil, err
+		}
+		s.secret = deriveStoreKey(extSecret, s.salt)
+	} else {
+		secret := make([]byte, 32)
+		if _, err := rand.Read(secret); err != nil {
+			return nil, err
+		}
+		s.secret = secret
+		// H8: say what this mode actually is. The key sits next to the
+		// ciphertext, so this protects against casual file browsing, not
+		// against anyone who can read users.json.
+		log.Printf("[AUTH] WARNING: no %s configured — the user-store key is stored inside %s, so the encryption is obfuscation only. Set %s (or %s) to keep the key out of the file.", envStoreSecret, s.path, envStoreSecret, envStoreSecretFile)
 	}
-	s.secret = secret
 	s.users = make(map[string]*userRecord)
 	if err := s.persist(); err != nil {
 		return nil, err
 	}
-	log.Printf("[AUTH] Created encrypted user store at %s", s.path)
+	log.Printf("[AUTH] Created user store at %s", s.path)
 	return s, nil
 }
 
-// load decrypts users.json, generating/repairing the secret from its header.
-func (s *authStore) load(data []byte) error {
+// gcmNonceSize is AES-GCM's fixed nonce size. Validated on load (M9).
+const gcmNonceSize = 12
+
+// load decrypts users.json and establishes the store key. extSecret is the
+// externally supplied key material (nil when none is configured).
+func (s *authStore) load(data []byte, extSecret []byte) error {
 	var blob struct {
+		KDF    string `json:"kdf"`
+		Salt   []byte `json:"salt"`
 		Secret []byte `json:"secret"`
 		Nonce  []byte `json:"nonce"`
 		Data   []byte `json:"data"`
 	}
-	if err := json.Unmarshal(data, &blob); err != nil || len(blob.Secret) != 32 {
+	if err := json.Unmarshal(data, &blob); err != nil {
 		return fmt.Errorf("malformed users store")
 	}
-	s.secret = blob.Secret
-	plaintext, err := decryptUsers(blob.Secret, blob.Nonce, blob.Data)
+	// M9: explicitly validate the nonce. A truncated/oversized nonce from a
+	// partially-written or hand-edited file would otherwise be handed straight
+	// to gcm.Open, whose behaviour for a wrong nonce length is
+	// version-dependent (error vs panic); a panic here would abort startup
+	// with a stack trace instead of the intended fail-closed message.
+	if len(blob.Nonce) != gcmNonceSize {
+		return fmt.Errorf("malformed users store (nonce length %d)", len(blob.Nonce))
+	}
+	// GCM ciphertext always carries a 16-byte tag; anything shorter is junk.
+	if len(blob.Data) < gcmNonceSize+4 {
+		return fmt.Errorf("malformed users store (ciphertext length %d)", len(blob.Data))
+	}
+
+	key := blob.Secret
+	switch blob.KDF {
+	case storeKDFEnv:
+		// H8 external-key mode: the file must be decryptable ONLY with the
+		// external secret. Missing secret ⇒ fail closed rather than silently
+		// starting with no accounts.
+		if len(extSecret) == 0 {
+			return fmt.Errorf("users store was written with an external key but neither %s nor %s is set in the environment", envStoreSecret, envStoreSecretFile)
+		}
+		if len(blob.Salt) < storeSaltSize {
+			return fmt.Errorf("malformed users store (salt length %d)", len(blob.Salt))
+		}
+		s.external = true
+		s.salt = blob.Salt
+		key = deriveStoreKey(extSecret, blob.Salt)
+	default:
+		if len(blob.Secret) != 32 {
+			return fmt.Errorf("malformed users store")
+		}
+	}
+
+	plaintext, err := decryptUsers(key, blob.Nonce, blob.Data)
 	if err != nil {
+		if blob.KDF == storeKDFEnv {
+			return fmt.Errorf("decrypting users store: %w (the external key changed, or users.json was copied from another deployment)", err)
+		}
 		return fmt.Errorf("decrypting users store: %w", err)
 	}
 	s.users = make(map[string]*userRecord)
@@ -122,21 +266,52 @@ func (s *authStore) load(data []byte) error {
 			return fmt.Errorf("parsing users: %w", err)
 		}
 	}
+
+	// H8 migration: an inline-key file plus a now-configured external secret is
+	// rewritten in external-key form on the next persist (newAuthStore persists
+	// immediately, after backing the file up). Session cookies are signed with
+	// the store key, so this logs everyone out once — expected when the key
+	// source changes.
+	if blob.KDF != storeKDFEnv && len(extSecret) > 0 {
+		salt := make([]byte, storeSaltSize)
+		if _, err := rand.Read(salt); err != nil {
+			return err
+		}
+		s.external = true
+		s.salt = salt
+		s.secret = deriveStoreKey(extSecret, salt)
+		s.needsRewrite = true
+		return nil
+	}
+
+	s.secret = key
 	return nil
 }
 
-// persist AES-256-GCM encrypts the user map and rewrites users.json.
+// persist AES-256-GCM encrypts the user map and rewrites users.json, writing
+// the external-key shape when the store key is not file-resident (H8).
 func (s *authStore) persist() error {
 	plaintext, err := json.Marshal(s.users)
 	if err != nil {
 		return err
 	}
-	nonce := make([]byte, 12)
+	nonce := make([]byte, gcmNonceSize)
 	if _, err := rand.Read(nonce); err != nil {
 		return err
 	}
 	data := encryptUsers(s.secret, nonce, plaintext)
-	blob, err := json.Marshal(map[string][]byte{"secret": s.secret, "nonce": nonce, "data": data})
+
+	var blob []byte
+	if s.external {
+		blob, err = json.Marshal(map[string]interface{}{
+			"kdf":   storeKDFEnv,
+			"salt":  s.salt,
+			"nonce": nonce,
+			"data":  data,
+		})
+	} else {
+		blob, err = json.Marshal(map[string][]byte{"secret": s.secret, "nonce": nonce, "data": data})
+	}
 	if err != nil {
 		return err
 	}
@@ -177,6 +352,19 @@ func hashPassword(password string) (string, error) {
 	}
 	h := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
 	return fmt.Sprintf("argon2id$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(h)), nil
+}
+
+// hashSem bounds concurrent argon2id derivations (L10). Each derivation
+// allocates 64 MB; holding it under store.mu stalls every login and gate
+// check, and moving it out of the lock would otherwise leave the count
+// unbounded (first-run registration needs no session at all).
+var hashSem = make(chan struct{}, 2)
+
+// hashPasswordLimited is hashPassword plus the global derivation cap.
+func hashPasswordLimited(password string) (string, error) {
+	hashSem <- struct{}{}
+	defer func() { <-hashSem }()
+	return hashPassword(password)
 }
 
 // verifyPassword checks a password against a stored argon2id hash of the
@@ -279,6 +467,14 @@ func parseSession(key []byte, cookie string) (string, time.Time, bool) {
 	return s.U, exp, true
 }
 
+// sessionSecure mirrors cfg.Auth.SecureCookies, flipped once at startup (L12).
+// HttpOnly + SameSite=Lax already cover cross-site POST abuse; Secure is the
+// piece that matters only once something terminates TLS in front of the server,
+// and it must stay false on plain-HTTP LAN installs or the cookie would never
+// be sent at all. Kept as an atomic so the cookie helpers don't need the config
+// threaded through every call.
+var sessionSecure atomic.Bool
+
 func setSessionCookie(c *gin.Context, secret []byte, username string, exp time.Time) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     sessionCookieName,
@@ -286,6 +482,7 @@ func setSessionCookie(c *gin.Context, secret []byte, username string, exp time.T
 		Path:     "/",
 		MaxAge:   int(time.Until(exp).Seconds()),
 		HttpOnly: true,
+		Secure:   sessionSecure.Load(),
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -293,12 +490,17 @@ func setSessionCookie(c *gin.Context, secret []byte, username string, exp time.T
 func clearSessionCookie(c *gin.Context) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name: sessionCookieName, Value: "", Path: "/", MaxAge: -1,
-		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		HttpOnly: true, Secure: sessionSecure.Load(), SameSite: http.SameSiteLaxMode,
 	})
 }
 
-// currentUser returns the signed-in username and expiry, or empty string.
-func currentUser(c *gin.Context, secret []byte) (string, time.Time) {
+// sessionUser validates the session cookie (HMAC + expiry) and performs the
+// sliding refresh, but does NOT verify that the referenced user record still
+// exists. Callers that already hold store.mu MUST use this variant — the
+// store check takes store.mu.RLock, and Go's RWMutex would deadlock on a
+// nested RLock with a writer queued in between. Every gate should use
+// authStore.currentUser instead.
+func sessionUser(c *gin.Context, secret []byte) (string, time.Time) {
 	ck, err := c.Request.Cookie(sessionCookieName)
 	if err != nil {
 		return "", time.Time{}
@@ -314,6 +516,28 @@ func currentUser(c *gin.Context, secret []byte) (string, time.Time) {
 	return user, exp
 }
 
+// currentUser returns the signed-in username and expiry, or empty string.
+//
+// H6: the session cookie is stateless, so HMAC + expiry alone would keep a
+// deleted (or renamed) user's cookie valid for the remaining TTL — up to 30
+// days of full images/h-manga access. adminGate/requireAdmin always consulted
+// the store and therefore revoked correctly; every other gate did not. The
+// store lookup makes revocation uniform: deleting a user invalidates their
+// sessions on the next request, on every gate.
+func (s *authStore) currentUser(c *gin.Context) (string, time.Time) {
+	user, exp := sessionUser(c, s.secret)
+	if user == "" {
+		return "", time.Time{}
+	}
+	s.mu.RLock()
+	_, exists := s.users[strings.ToLower(user)]
+	s.mu.RUnlock()
+	if !exists {
+		return "", time.Time{}
+	}
+	return user, exp
+}
+
 // ============================================================
 // Middleware
 // ============================================================
@@ -322,9 +546,9 @@ func currentUser(c *gin.Context, secret []byte) (string, time.Time) {
 // marked Cache-Control: private so shared HTTP caches never store them.
 func requireAuth(store *authStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		user, _ := currentUser(c, store.secret)
+		user, _ := store.currentUser(c)
 		if user == "" {
-			logSessionReject(c, store.secret, "requireAuth")
+			logSessionReject(c, store, "requireAuth")
 			c.Header("Cache-Control", "no-store")
 			c.AbortWithStatusJSON(401, gin.H{"error": "Authentication required"})
 			return
@@ -339,10 +563,24 @@ func requireAuth(store *authStore) gin.HandlerFunc {
 // bad-signature vs expired). Always logged (not debug-gated): rejections
 // are rare, and this is the primary diagnostic for "logged out on close"
 // mobile reports.
-func logSessionReject(c *gin.Context, secret []byte, gate string) {
+func logSessionReject(c *gin.Context, store *authStore, gate string) {
 	reason := "no-cookie"
 	if ck, err := c.Request.Cookie(sessionCookieName); err == nil {
-		reason = sessionRejectReason(sessionKey(secret), ck.Value)
+		key := sessionKey(store.secret)
+		reason = sessionRejectReason(key, ck.Value)
+		// H6: a correctly-signed, unexpired cookie whose user record no longer
+		// exists is rejected by authStore.currentUser. Report it as such
+		// instead of logging a rejection with reason "valid".
+		if reason == "valid" {
+			if user, _, ok := parseSession(key, ck.Value); ok {
+				store.mu.RLock()
+				_, exists := store.users[strings.ToLower(user)]
+				store.mu.RUnlock()
+				if !exists {
+					reason = "deleted-user"
+				}
+			}
+		}
 	}
 	log.Printf("[AUTH] 401 gate=%s path=%s reason=%s ip=%s", gate, c.Request.URL.Path, reason, c.ClientIP())
 }
@@ -381,7 +619,7 @@ func loginFailed(src string) bool {
 // requireAdmin requires an admin-role session.
 func requireAdmin(store *authStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		user, _ := currentUser(c, store.secret)
+		user, _ := store.currentUser(c)
 		if user == "" {
 			c.Header("Cache-Control", "no-store")
 			c.AbortWithStatusJSON(401, gin.H{"error": "Authentication required"})
@@ -439,12 +677,12 @@ func sectionGate(store *authStore, enabled bool) gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		if user, _ := currentUser(c, store.secret); user != "" {
+		if user, _ := store.currentUser(c); user != "" {
 			c.Header("Cache-Control", "private")
 			c.Next()
 			return
 		}
-		logSessionReject(c, store.secret, "mediaGate")
+		logSessionReject(c, store, "mediaGate")
 		c.Header("Cache-Control", "no-store")
 		c.AbortWithStatusJSON(401, gin.H{"error": "Authentication required"})
 	}
@@ -496,23 +734,23 @@ func (a *authContext) readGate() gin.HandlerFunc {
 		if section == "" {
 			// Ambiguous scope — require auth (tags, series-info without an
 			// explicit manga section are treated as gated).
-			if user, _ := currentUser(c, a.store.secret); user != "" {
+			if user, _ := a.store.currentUser(c); user != "" {
 				c.Header("Cache-Control", "private")
 				c.Next()
 				return
 			}
-			logSessionReject(c, a.store.secret, "readGate")
+			logSessionReject(c, a.store, "readGate")
 			c.Header("Cache-Control", "no-store")
 			c.AbortWithStatusJSON(401, gin.H{"error": "Authentication required"})
 			return
 		}
 		// Non-manga section read.
-		if user, _ := currentUser(c, a.store.secret); user != "" {
+		if user, _ := a.store.currentUser(c); user != "" {
 			c.Header("Cache-Control", "private")
 			c.Next()
 			return
 		}
-		logSessionReject(c, a.store.secret, "readGate")
+		logSessionReject(c, a.store, "readGate")
 		c.Header("Cache-Control", "no-store")
 		c.AbortWithStatusJSON(401, gin.H{"error": "Authentication required"})
 	}
@@ -526,9 +764,9 @@ func (a *authContext) adminGate() gin.HandlerFunc {
 			c.Next()
 			return
 		}
-		user, _ := currentUser(c, a.store.secret)
+		user, _ := a.store.currentUser(c)
 		if user == "" {
-			logSessionReject(c, a.store.secret, "adminGate")
+			logSessionReject(c, a.store, "adminGate")
 			c.Header("Cache-Control", "no-store")
 			c.AbortWithStatusJSON(401, gin.H{"error": "Authentication required"})
 			return
@@ -574,6 +812,12 @@ func (a *authContext) userGate() gin.HandlerFunc {
 // silently disabling auth while config.json says auth.enabled: true — a
 // corrupt/unreadable store must never fail open to a public server.
 func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
+	// L12: latch the Secure-cookie preference before any cookie can be issued.
+	sessionSecure.Store(cfg.Auth.SecureCookies)
+	if cfg.Auth.SecureCookies {
+		log.Printf("[AUTH] Session cookies marked Secure (auth.secure_cookies=true) — only serve the app over HTTPS in this mode")
+	}
+
 	store, err := newAuthStore(filepath.Dir(configFilePath))
 	if err != nil {
 		log.Printf("[AUTH] FATAL: auth.enabled is true but the user store is unusable: %v", err)
@@ -624,7 +868,9 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 		store.mu.RLock()
 		first := len(store.users) == 0
 		if !first {
-			user, _ := currentUser(c, store.secret)
+			// store.mu is held here, so this MUST be the lock-free parse
+			// variant: store.currentUser would take a nested RLock.
+			user, _ := sessionUser(c, store.secret)
 			rec := store.users[strings.ToLower(user)]
 			if user == "" {
 				store.mu.RUnlock()
@@ -651,6 +897,24 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 			}
 		}
 
+		// L10: derive the hash OUTSIDE store.mu. A 64 MB argon2id derivation
+		// under the write lock blocks every login (RLock) and every gate check
+		// for its full duration. An advisory existence check under RLock first
+		// avoids spending a derivation on the common duplicate-username case;
+		// authoritative dedup still happens under the write lock below.
+		store.mu.RLock()
+		_, dup := store.users[username]
+		store.mu.RUnlock()
+		if dup {
+			c.JSON(409, gin.H{"error": "Username already taken"})
+			return
+		}
+		pwHash, hashErr := hashPasswordLimited(req.Password)
+		if hashErr != nil {
+			c.JSON(500, gin.H{"error": "Failed to hash password"})
+			return
+		}
+
 		// M5: the write-locked section re-derives `first` — two concurrent
 		// registrations must not both observe an empty store and become
 		// admin. The pre-lock check above is just a fast rejection path.
@@ -663,12 +927,6 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 		if _, exists := store.users[username]; exists {
 			store.mu.Unlock()
 			c.JSON(409, gin.H{"error": "Username already taken"})
-			return
-		}
-		pwHash, hashErr := hashPassword(req.Password)
-		if hashErr != nil {
-			store.mu.Unlock()
-			c.JSON(500, gin.H{"error": "Failed to hash password"})
 			return
 		}
 		store.users[username] = &userRecord{
@@ -728,7 +986,7 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 	})
 
 	api.GET("/auth/me", func(c *gin.Context) {
-		user, _ := currentUser(c, store.secret)
+		user, _ := store.currentUser(c)
 		if user == "" {
 			c.Header("Cache-Control", "no-store")
 			c.JSON(401, gin.H{"error": "Not signed in"})
@@ -745,7 +1003,7 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 	})
 
 	api.POST("/auth/change-password", func(c *gin.Context) {
-		user, _ := currentUser(c, store.secret)
+		user, _ := store.currentUser(c)
 		if user == "" {
 			c.Header("Cache-Control", "no-store")
 			c.JSON(401, gin.H{"error": "Authentication required"})
@@ -759,22 +1017,39 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 			c.JSON(400, gin.H{"error": "next password must be at least 8 characters"})
 			return
 		}
-		store.mu.Lock()
+		// L10: read the existing hash under RLock, then run BOTH argon2id
+		// derivations without holding store.mu. Previously the write lock was
+		// held across verify + rehash (two 64 MB derivations plus a disk
+		// write), stalling every concurrent login and gate check.
+		store.mu.RLock()
 		rec := store.users[strings.ToLower(user)]
-		if rec == nil {
-			store.mu.Unlock()
+		oldHash := ""
+		if rec != nil {
+			oldHash = rec.Argon2Hash
+		}
+		store.mu.RUnlock()
+		if oldHash == "" {
+			c.Header("Cache-Control", "no-store")
 			c.JSON(401, gin.H{"error": "Unknown user"})
 			return
 		}
-		if !verifyPassword(req.Old, rec.Argon2Hash) {
-			store.mu.Unlock()
+		if !verifyPassword(req.Old, oldHash) {
 			c.JSON(403, gin.H{"error": "Current password is incorrect"})
 			return
 		}
-		nextHash, hashErr := hashPassword(req.Next)
+		nextHash, hashErr := hashPasswordLimited(req.Next)
 		if hashErr != nil {
-			store.mu.Unlock()
 			c.JSON(500, gin.H{"error": "Failed to hash password"})
+			return
+		}
+		// Re-take the write lock and confirm nothing changed while it was
+		// released (concurrent change, or deletion of this very user).
+		store.mu.Lock()
+		rec = store.users[strings.ToLower(user)]
+		if rec == nil || rec.Argon2Hash != oldHash {
+			store.mu.Unlock()
+			c.Header("Cache-Control", "no-store")
+			c.JSON(401, gin.H{"error": "Unknown user"})
 			return
 		}
 		rec.Argon2Hash = nextHash
