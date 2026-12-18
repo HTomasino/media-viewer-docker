@@ -345,15 +345,18 @@ func (n *DiscordNotifier) sendRawMessage(title, message string) error {
 }
 
 // discordRequest executes a single Discord API request, honoring rate limits.
-// It serializes all requests through sendMu to avoid racing the same bucket.
+// It serializes the HTTP attempts themselves through sendMu so the bucket
+// tracking logic doesn't race with itself — but ALL rate-limit sleeps happen
+// with NO lock held. Sleeping under sendMu (429 Retry-After) or under rateMu
+// (bucket-exhausted backoff) used to serialize every other send across
+// scans and API handlers behind the wait, so one dead/rate-limited bucket
+// could stall notification callers (including request handlers) for a minute
+// or more.
 func (n *DiscordNotifier) discordRequest(method, path string, body interface{}, result interface{}) error {
-	n.sendMu.Lock()
-	defer n.sendMu.Unlock()
-
 	url := discordAPIBase + path
 	var bodyData []byte
-	var err error
 	if body != nil {
+		var err error
 		bodyData, err = json.Marshal(body)
 		if err != nil {
 			return fmt.Errorf("marshal request body: %w", err)
@@ -380,50 +383,65 @@ func (n *DiscordNotifier) discordRequest(method, path string, body interface{}, 
 		return req, nil
 	}
 
-	req, err := makeReq()
-	if err != nil {
-		return fmt.Errorf("create request: %w", err)
-	}
+	// attempt performs ONE HTTP exchange under sendMu (including bucket
+	// bookkeeping, which is lock-cheap) and returns the status, the raw body,
+	// and any wait the server asked us to honor. The wait is returned, never
+	// slept on, so the caller can sleep with sendMu released.
+	attempt := func() (status int, respBody []byte, sleep time.Duration, err error) {
+		n.sendMu.Lock()
+		defer n.sendMu.Unlock()
 
-	resp, err := n.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
-	}
-	defer resp.Body.Close()
-
-	// On 429, honor Retry-After and retry once.
-	if resp.StatusCode == http.StatusTooManyRequests {
-		retryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
-		var bodyRetry struct {
-			RetryAfter float64 `json:"retry_after"`
-		}
-		respBody, _ := io.ReadAll(resp.Body)
-		_ = json.Unmarshal(respBody, &bodyRetry)
-		if bodyRetry.RetryAfter > 0 {
-			retryAfter = time.Duration(bodyRetry.RetryAfter*1000) * time.Millisecond
-		}
-		if retryAfter <= 0 {
-			retryAfter = time.Second
-		}
-		log.Printf("[DISCORD] Rate limited on %s, sleeping %v", path, retryAfter)
-		time.Sleep(retryAfter)
-
-		req, err = makeReq()
+		req, err := makeReq()
 		if err != nil {
-			return fmt.Errorf("create retry request: %w", err)
+			return 0, nil, 0, fmt.Errorf("create request: %w", err)
 		}
-		resp, err = n.client.Do(req)
+		resp, err := n.client.Do(req)
+		if err != nil {
+			return 0, nil, 0, fmt.Errorf("request failed: %w", err)
+		}
+		defer resp.Body.Close()
+
+		respBody, _ = io.ReadAll(resp.Body)
+		status = resp.StatusCode
+
+		// On 429, take Retry-After from the header or the JSON body.
+		if status == http.StatusTooManyRequests {
+			sleep = parseRetryAfter(resp.Header.Get("Retry-After"))
+			var bodyRetry struct {
+				RetryAfter float64 `json:"retry_after"`
+			}
+			if json.Unmarshal(respBody, &bodyRetry) == nil && bodyRetry.RetryAfter > 0 {
+				sleep = time.Duration(bodyRetry.RetryAfter*1000) * time.Millisecond
+			}
+		}
+		// Bucket-exhaustion bookkeeping (no sleep inside).
+		if bucketSleep := n.updateRateLimit(resp.Header); bucketSleep > sleep {
+			sleep = bucketSleep
+		}
+		return status, respBody, sleep, nil
+	}
+
+	status, respBody, sleep, err := attempt()
+	if err != nil {
+		return err
+	}
+
+	// On 429, honor the wait with sendMu released and retry once.
+	if status == http.StatusTooManyRequests {
+		if sleep <= 0 {
+			sleep = time.Second
+		}
+		log.Printf("[DISCORD] Rate limited on %s, sleeping %v", path, sleep)
+		time.Sleep(sleep)
+
+		status, respBody, _, err = attempt()
 		if err != nil {
 			return fmt.Errorf("retry request failed: %w", err)
 		}
-		defer resp.Body.Close()
 	}
 
-	n.updateRateLimit(resp.Header)
-
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("discord %s %s returned %d: %s", method, path, resp.StatusCode, string(respBody))
+	if status >= 400 {
+		return fmt.Errorf("discord %s %s returned %d: %s", method, path, status, string(respBody))
 	}
 
 	if result != nil && len(respBody) > 0 {
@@ -434,11 +452,13 @@ func (n *DiscordNotifier) discordRequest(method, path string, body interface{}, 
 	return nil
 }
 
-// updateRateLimit parses X-RateLimit headers and sleeps if the bucket is exhausted.
-func (n *DiscordNotifier) updateRateLimit(header http.Header) {
+// updateRateLimit parses X-RateLimit headers and records bucket reset times.
+// If the bucket is exhausted it returns the delay the caller MUST sleep
+// (with all notifier locks released); it never sleeps itself.
+func (n *DiscordNotifier) updateRateLimit(header http.Header) time.Duration {
 	bucketID := header.Get("X-RateLimit-Bucket")
 	if bucketID == "" {
-		return
+		return 0
 	}
 
 	resetAfter := parseRetryAfter(header.Get("X-RateLimit-Reset-After"))
@@ -456,7 +476,6 @@ func (n *DiscordNotifier) updateRateLimit(header http.Header) {
 	}
 
 	n.rateMu.Lock()
-	defer n.rateMu.Unlock()
 
 	bucket := n.rateBuckets[bucketID]
 	if bucket == nil {
@@ -474,13 +493,18 @@ func (n *DiscordNotifier) updateRateLimit(header http.Header) {
 		bucket.resetAt = resetAt
 	}
 
+	var delay time.Duration
 	if remaining == 0 && !resetAt.IsZero() {
-		delay := time.Until(resetAt)
-		if delay > 0 {
-			log.Printf("[DISCORD] Bucket %s exhausted, sleeping %v", bucketID, delay)
-			time.Sleep(delay)
+		if d := time.Until(resetAt); d > 0 {
+			delay = d
 		}
 	}
+	n.rateMu.Unlock()
+
+	if delay > 0 {
+		log.Printf("[DISCORD] Bucket %s exhausted, sleeping %v", bucketID, delay)
+	}
+	return delay
 }
 
 func parseRetryAfter(v string) time.Duration {

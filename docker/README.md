@@ -136,9 +136,35 @@ decisions already baked in:
   `backend/Dockerfile`), and `/app` itself is read-only for the runtime
   user (uid 1000), so without `MV_USERS_DIR` an auth-enabled deployment
   fails closed at boot with `open /app/users.json.tmp: permission denied`.
-  Rotating `auth_secret` (or deleting `users.json` on the volume to
-  regenerate it) logs every client out — re-login required. Full spec:
-  `docs/authentication.md` in the repo.
+   Rotating `auth_secret` (or deleting `users.json` on the volume to
+   regenerate it) logs every client out — re-login required. Full spec:
+   `docs/authentication.md` in the repo.
+- **Auth key handling (do this once when you enable auth).** By default the
+  user-store key sits *inside* `users.json`, and because the session-HMAC key
+  is derived from that same secret, anyone who can read
+  `/app/data/users.json` recovers every password hash **and** can forge an
+  admin session cookie. The container logs a WARNING about this at boot
+  ("obfuscation only"). To move the key out of the file:
+
+  ```bash
+  mkdir -p secrets
+  head -c 32 /dev/urandom | base64 > secrets/store_secret
+  chmod 600 secrets/store_secret
+  # then in compose.yaml uncomment BOTH:
+  #   - ./secrets/store_secret:/run/secrets/store_secret:ro   (volumes)
+  #   - MV_STORE_SECRET_FILE=/run/secrets/store_secret        (environment)
+  docker compose up -d
+  ```
+
+  On first boot the store migrates itself to external-key form (`"kdf": "env"`)
+  and leaves a `users.json.pre-external-key` backup on the volume — that backup
+  is still plaintext-equivalent to the old store, so delete it once you are
+  confident. Afterwards, losing or changing the secret **fails closed**: the
+  container refuses to start with auth configured but an undecryptable store.
+  Keep the secret off any world-readable backup, and note that watchtower
+  recreates the container from the same compose file, so the bind mount must
+  stay in place across updates.
+
 
 ## 4. Build & run
 

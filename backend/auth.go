@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -44,6 +45,13 @@ type userRecord struct {
 	Argon2Hash string `json:"argon2Hash"`
 	Role       string `json:"role"` // "admin" | "user"
 	Created    int64  `json:"created"`
+	// PwVersion bumps on every successful password change (S-5). Session
+	// cookies carry it, so changing a password revokes every OTHER device's
+	// cookie on its next request (the acting device gets a re-issued one).
+	// Records written before this field existed unmarshal as 0, and cookies
+	// issued before the field existed also decode as 0 — so shipping this
+	// change logs nobody out; only a real password change does.
+	PwVersion int `json:"pwVersion"`
 }
 
 // users.json on disk has one of two shapes:
@@ -344,20 +352,43 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp, path)
 }
 
-// hashPassword derives an argon2id hash (time=1, memory=64MB, threads=4).
-func hashPassword(password string) (string, error) {
-	salt := make([]byte, 16)
+// M3: argon2id cost parameters. The time cost was 1 until the OWASP-minimum
+// bump to t=3. The stored format ("argon2id$<salt>$<hash>") records no
+// parameters, so a hash's cost cannot be read back from it — a bare bump would
+// therefore have locked out every existing account. Verification consequently
+// tries the current cost first and falls back to the legacy cost
+// (verifyPasswordAcceptLegacy), and a login that only matched at the legacy
+// cost is re-hashed at the current cost and persisted: existing users are
+// upgraded silently on their next login.
+const (
+	argon2TimeCost       = 3
+	argon2LegacyTimeCost = 1
+	argon2MemoryKiB      = 64 * 1024
+	argon2Threads        = 4
+	argon2KeyLen         = 32
+	argon2SaltLen        = 16
+)
+
+// hashPasswordWithCost derives an argon2id hash at an explicit time cost.
+func hashPasswordWithCost(password string, time uint32) (string, error) {
+	salt := make([]byte, argon2SaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", fmt.Errorf("salt generation: %w", err)
 	}
-	h := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, 32)
+	h := argon2.IDKey([]byte(password), salt, time, argon2MemoryKiB, argon2Threads, argon2KeyLen)
 	return fmt.Sprintf("argon2id$%s$%s", base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(h)), nil
+}
+
+// hashPassword derives an argon2id hash at the current cost (t=3).
+func hashPassword(password string) (string, error) {
+	return hashPasswordWithCost(password, argon2TimeCost)
 }
 
 // hashSem bounds concurrent argon2id derivations (L10). Each derivation
 // allocates 64 MB; holding it under store.mu stalls every login and gate
 // check, and moving it out of the lock would otherwise leave the count
-// unbounded (first-run registration needs no session at all).
+// unbounded (first-run registration needs no session at all). Verifications
+// take the same semaphore (S-4) — they cost exactly what a hash costs.
 var hashSem = make(chan struct{}, 2)
 
 // hashPasswordLimited is hashPassword plus the global derivation cap.
@@ -367,11 +398,9 @@ func hashPasswordLimited(password string) (string, error) {
 	return hashPassword(password)
 }
 
-// verifyPassword checks a password against a stored argon2id hash of the
-// form "argon2id$<salt>$<hash>". Unknown-user logins pass the startup-derived
-// dummyHash (see setupAuthRoutes) so every login costs exactly one 64MB
-// argon2id derivation regardless of whether the username exists.
-func verifyPassword(password, stored string) bool {
+// verifyPasswordAtCost checks a password against a stored argon2id hash of the
+// form "argon2id$<salt>$<hash>" at an explicit time cost.
+func verifyPasswordAtCost(password, stored string, time uint32) bool {
 	parts := strings.Split(stored, "$")
 	if len(parts) != 3 || parts[0] != "argon2id" {
 		return false
@@ -381,8 +410,39 @@ func verifyPassword(password, stored string) bool {
 	if err1 != nil || err2 != nil {
 		return false
 	}
-	h := argon2.IDKey([]byte(password), salt, 1, 64*1024, 4, uint32(len(want)))
+	h := argon2.IDKey([]byte(password), salt, time, argon2MemoryKiB, argon2Threads, uint32(len(want)))
 	return subtle.ConstantTimeCompare(h, want) == 1
+}
+
+// verifyPassword checks a password against a stored hash at the CURRENT cost.
+// Unknown-user logins pass the startup-derived dummyHash (see
+// setupAuthRoutes) so every login costs exactly one 64MB argon2id derivation
+// regardless of whether the username exists.
+func verifyPassword(password, stored string) bool {
+	return verifyPasswordAtCost(password, stored, argon2TimeCost)
+}
+
+// verifyPasswordAcceptLegacy is verifyPassword plus the pre-bump fallback.
+// ok reports whether the password matches at either cost; legacy is true only
+// when it matched at the legacy cost — the caller should then re-hash at the
+// current cost and persist (upgrade-on-login).
+func verifyPasswordAcceptLegacy(password, stored string) (ok, legacy bool) {
+	if verifyPasswordAtCost(password, stored, argon2TimeCost) {
+		return true, false
+	}
+	if verifyPasswordAtCost(password, stored, argon2LegacyTimeCost) {
+		return true, true
+	}
+	return false, false
+}
+
+// verifyPasswordLimited runs a dual-cost verification under the global
+// derivation cap (S-4). Without it, a spread of source IPs could each pay a
+// full 64 MB derivation concurrently: hashSem had only ever guarded hashing.
+func verifyPasswordLimited(password, stored string) (ok, legacy bool) {
+	hashSem <- struct{}{}
+	defer func() { <-hashSem }()
+	return verifyPasswordAcceptLegacy(password, stored)
 }
 
 // ============================================================
@@ -401,12 +461,46 @@ func signSession(key []byte, payload []byte) string {
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-// issueSession builds the cookie value "<b64 payload>.<b64 hmac>".
-func issueSession(key []byte, username string, exp time.Time) string {
+// S-4/S-6: hard caps on credential fields. argon2's compression pass is linear
+// in password bytes, so an unbounded password converts the 10 MB body limit
+// into unbounded server-side work per attempt; 1 KB is far beyond any real
+// passphrase. Usernames become map keys, log-line contents and payload bytes
+// inside that user's session cookies, so they get a charset rule too.
+const (
+	maxPasswordBytes = 1024
+	maxUsernameLen   = 64
+)
+
+// usernamePattern is enforced after normalization (lowercase + trim) at every
+// entry point that creates an account (S-6).
+var usernamePattern = regexp.MustCompile(`^[a-z0-9_.-]{1,64}$`)
+
+// truncateForLog bounds a client-supplied field before it reaches the log, so a
+// hostile multi-megabyte username cannot bloat every log line and journal entry
+// (S-6).
+func truncateForLog(s string) string {
+	const max = 96
+	if len(s) <= max {
+		return s
+	}
+	return fmt.Sprintf("%s...(truncated, %d bytes)", s[:max], len(s))
+}
+
+// validUsername reports whether a NORMALIZED username is acceptable.
+func validUsername(username string) bool {
+	return len(username) <= maxUsernameLen && usernamePattern.MatchString(username)
+}
+
+// issueSession builds the cookie value "<b64 payload>.<b64 hmac>". pv is the
+// user's password version (S-5): gates reject a cookie whose version no longer
+// matches the stored record, which is what makes a password change revoke the
+// user's other devices.
+func issueSession(key []byte, username string, exp time.Time, pv int) string {
 	payload, _ := json.Marshal(struct {
 		U string `json:"u"`
 		E int64  `json:"e"`
-	}{username, exp.Unix()})
+		V int    `json:"v"`
+	}{username, exp.Unix(), pv})
 	p := base64.RawURLEncoding.EncodeToString(payload)
 	return p + "." + signSession(key, []byte(p))
 }
@@ -446,25 +540,26 @@ func sessionRejectReason(key []byte, cookie string) string {
 }
 
 // parseSession validates the cookie and returns the username + expiry.
-func parseSession(key []byte, cookie string) (string, time.Time, bool) {
+func parseSession(key []byte, cookie string) (string, time.Time, int, bool) {
 	if sessionRejectReason(key, cookie) != "valid" {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	dot := strings.LastIndex(cookie, ".")
 	payloadB64, _ := cookie[:dot], cookie[dot+1:]
 	payload, err := base64.RawURLEncoding.DecodeString(payloadB64)
 	if err != nil {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	var s struct {
 		U string `json:"u"`
 		E int64  `json:"e"`
+		V int    `json:"v"`
 	}
 	if err := json.Unmarshal(payload, &s); err != nil || s.U == "" {
-		return "", time.Time{}, false
+		return "", time.Time{}, 0, false
 	}
 	exp := time.Unix(s.E, 0)
-	return s.U, exp, true
+	return s.U, exp, s.V, true
 }
 
 // sessionSecure mirrors cfg.Auth.SecureCookies, flipped once at startup (L12).
@@ -475,10 +570,10 @@ func parseSession(key []byte, cookie string) (string, time.Time, bool) {
 // threaded through every call.
 var sessionSecure atomic.Bool
 
-func setSessionCookie(c *gin.Context, secret []byte, username string, exp time.Time) {
+func setSessionCookie(c *gin.Context, secret []byte, username string, exp time.Time, pv int) {
 	http.SetCookie(c.Writer, &http.Cookie{
 		Name:     sessionCookieName,
-		Value:    issueSession(sessionKey(secret), username, exp),
+		Value:    issueSession(sessionKey(secret), username, exp, pv),
 		Path:     "/",
 		MaxAge:   int(time.Until(exp).Seconds()),
 		HttpOnly: true,
@@ -500,20 +595,22 @@ func clearSessionCookie(c *gin.Context) {
 // store check takes store.mu.RLock, and Go's RWMutex would deadlock on a
 // nested RLock with a writer queued in between. Every gate should use
 // authStore.currentUser instead.
-func sessionUser(c *gin.Context, secret []byte) (string, time.Time) {
+func sessionUser(c *gin.Context, secret []byte) (string, time.Time, int) {
 	ck, err := c.Request.Cookie(sessionCookieName)
 	if err != nil {
-		return "", time.Time{}
+		return "", time.Time{}, 0
 	}
-	user, exp, ok := parseSession(sessionKey(secret), ck.Value)
+	user, exp, pv, ok := parseSession(sessionKey(secret), ck.Value)
 	if !ok {
-		return "", time.Time{}
+		return "", time.Time{}, 0
 	}
-	// Sliding refresh: re-issue when within 7 days of expiry.
+	// Sliding refresh: re-issue when within 7 days of expiry. The password
+	// version is carried over unchanged — refreshing is not a re-login, so it
+	// must not silently re-validate a revoked cookie either.
 	if time.Until(exp) < sessionRefreshWin {
-		setSessionCookie(c, secret, user, time.Now().Add(sessionTTL))
+		setSessionCookie(c, secret, user, time.Now().Add(sessionTTL), pv)
 	}
-	return user, exp
+	return user, exp, pv
 }
 
 // currentUser returns the signed-in username and expiry, or empty string.
@@ -524,13 +621,21 @@ func sessionUser(c *gin.Context, secret []byte) (string, time.Time) {
 // the store and therefore revoked correctly; every other gate did not. The
 // store lookup makes revocation uniform: deleting a user invalidates their
 // sessions on the next request, on every gate.
+//
+// S-5: the same lookup now also compares the cookie's password version against
+// the record's. Deleting a user revokes by making the record absent; changing a
+// password revokes by bumping the version. Because EVERY gate funnels through
+// here, no individual handler needs to know about either.
 func (s *authStore) currentUser(c *gin.Context) (string, time.Time) {
-	user, exp := sessionUser(c, s.secret)
+	user, exp, pv := sessionUser(c, s.secret)
 	if user == "" {
 		return "", time.Time{}
 	}
 	s.mu.RLock()
-	_, exists := s.users[strings.ToLower(user)]
+	rec, exists := s.users[strings.ToLower(user)]
+	if exists && rec.PwVersion != pv {
+		exists = false
+	}
 	s.mu.RUnlock()
 	if !exists {
 		return "", time.Time{}
@@ -572,18 +677,49 @@ func logSessionReject(c *gin.Context, store *authStore, gate string) {
 		// exists is rejected by authStore.currentUser. Report it as such
 		// instead of logging a rejection with reason "valid".
 		if reason == "valid" {
-			if user, _, ok := parseSession(key, ck.Value); ok {
+			if user, _, pv, ok := parseSession(key, ck.Value); ok {
 				store.mu.RLock()
-				_, exists := store.users[strings.ToLower(user)]
-				store.mu.RUnlock()
+				rec, exists := store.users[strings.ToLower(user)]
 				if !exists {
 					reason = "deleted-user"
+				} else if rec.PwVersion != pv {
+					// S-5: this is the expected diagnostic when a password
+					// change revokes a cookie from another device.
+					reason = "stale-password"
 				}
+				store.mu.RUnlock()
 			}
 		}
 	}
+	// Throttle: a client with a broken cookie polling gated endpoints used to
+	// emit one line (under the log ring's mutex + one syscall to an
+	// unbuffered file) per request, serializing every logging handler behind
+	// the spam. One line per (ip, gate, reason) per 30s keeps the
+	// diagnostic, drops the flood.
+	key := gate + "|" + reason + "|" + c.ClientIP()
+	now := time.Now()
+	rejectLogMu.Lock()
+	last, seen := rejectLogAt[key]
+	if seen && now.Sub(last) < 30*time.Second {
+		rejectLogMu.Unlock()
+		return
+	}
+	rejectLogAt[key] = now
+	if len(rejectLogAt) > 1024 { // bounded growth: sweep stale keys
+		for k, t := range rejectLogAt {
+			if now.Sub(t) > 5*time.Minute {
+				delete(rejectLogAt, k)
+			}
+		}
+	}
+	rejectLogMu.Unlock()
 	log.Printf("[AUTH] 401 gate=%s path=%s reason=%s ip=%s", gate, c.Request.URL.Path, reason, c.ClientIP())
 }
+
+var (
+	rejectLogMu sync.Mutex
+	rejectLogAt = map[string]time.Time{}
+)
 
 // loginLimiter is a small sliding-window rate limiter for /api/auth/login
 // (M2): 10 failed logins per source IP within a 5-minute window. Each
@@ -591,6 +727,10 @@ func logSessionReject(c *gin.Context, store *authStore, gate string) {
 // unauthenticated attacker could force large concurrent memory allocations.
 // Sized for a handful of concurrent clients; map entries are pruned on each
 // check, so stale IPs' entries are freed lazily.
+//
+// It also throttles /api/auth/change-password (S-5) under the key
+// "pwchange:<username>" — per USER rather than per IP, because the thing being
+// guessed there is a single account's current password.
 var loginLimiter = struct {
 	sync.Mutex
 	failed map[string][]time.Time // source IP -> failure timestamps
@@ -606,6 +746,15 @@ func loginFailed(src string) bool {
 	defer loginLimiter.Unlock()
 	now := time.Now()
 	cutoff := now.Add(-5 * time.Minute)
+	// The per-IP prune below only frees the checked IP's entry; a spread of
+	// distinct IPs grew the map without bound. Sweep occasionally.
+	if len(loginLimiter.failed) > 256 {
+		for ip, ts := range loginLimiter.failed {
+			if len(pruneTimestamps(ts, cutoff)) == 0 {
+				delete(loginLimiter.failed, ip)
+			}
+		}
+	}
 	kept := loginLimiter.failed[src][:0]
 	for _, t := range loginLimiter.failed[src] {
 		if t.After(cutoff) {
@@ -614,6 +763,37 @@ func loginFailed(src string) bool {
 	}
 	loginLimiter.failed[src] = append(kept, now)
 	return len(loginLimiter.failed[src]) > 10
+}
+
+// pruneTimestamps returns ts with entries before cutoff dropped, without
+// modifying the input slice. Used by the loginLimiter map sweep.
+func pruneTimestamps(ts []time.Time, cutoff time.Time) []time.Time {
+	out := make([]time.Time, 0, len(ts))
+	for _, t := range ts {
+		if t.After(cutoff) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// loginLimited is the read-only peek callers must consult BEFORE the expensive
+// derivation (S-4). Previously the limiter was only consulted after a full
+// argon2id verify, so an IP already over the limit kept paying 64 MB of work
+// per attempt. This records nothing — loginFailed stays the recording call.
+// The same window is reused for change-password attempts, keyed by user
+// (S-5), which is why the parameter is a key rather than strictly an IP.
+func loginLimited(key string) bool {
+	loginLimiter.Lock()
+	defer loginLimiter.Unlock()
+	cutoff := time.Now().Add(-5 * time.Minute)
+	kept := 0
+	for _, t := range loginLimiter.failed[key] {
+		if t.After(cutoff) {
+			kept++
+		}
+	}
+	return kept > 10
 }
 
 // requireAdmin requires an admin-role session.
@@ -855,8 +1035,16 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 			return
 		}
 		username := strings.ToLower(strings.TrimSpace(req.Username))
-		if username == "" || len(req.Password) < 8 {
-			c.JSON(400, gin.H{"error": "password must be at least 8 characters"})
+		// S-6: a username is a map key, a log line and payload bytes inside
+		// every cookie this user gets, so it gets a charset rule as well as a
+		// length cap. S-4: the password gets an upper bound too — argon2's
+		// work scales with password bytes.
+		if !validUsername(username) {
+			c.JSON(400, gin.H{"error": "username must be 1-64 characters of a-z, 0-9, '_', '.' or '-' (lowercase)"})
+			return
+		}
+		if len(req.Password) < 8 || len(req.Password) > maxPasswordBytes {
+			c.JSON(400, gin.H{"error": fmt.Sprintf("password must be 8-%d characters", maxPasswordBytes)})
 			return
 		}
 
@@ -870,7 +1058,7 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 		if !first {
 			// store.mu is held here, so this MUST be the lock-free parse
 			// variant: store.currentUser would take a nested RLock.
-			user, _ := sessionUser(c, store.secret)
+			user, _, pv := sessionUser(c, store.secret)
 			rec := store.users[strings.ToLower(user)]
 			if user == "" {
 				store.mu.RUnlock()
@@ -878,7 +1066,7 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 				c.JSON(401, gin.H{"error": "Authentication required"})
 				return
 			}
-			if rec != nil && rec.Role == "admin" {
+			if rec != nil && rec.Role == "admin" && rec.PwVersion == pv {
 				adminConfirmed = true
 			}
 		}
@@ -954,29 +1142,74 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 			c.JSON(400, gin.H{"error": "Invalid request"})
 			return
 		}
-		username := strings.ToLower(strings.TrimSpace(req.Username))
-		store.mu.RLock()
-		rec := store.users[username]
-		stored := dummyHash // timing equalizer for unknown users (M2)
-		if rec != nil {
-			stored = rec.Argon2Hash
+		ip := c.ClientIP()
+		// S-4: consult the limiter BEFORE the derivation. An IP already over
+		// the limit used to pay a full 64 MB argon2id derivation on every
+		// attempt, because loginFailed was only reached after verifying.
+		if loginLimited(ip) {
+			log.Printf("[AUTH] Login rate-limited for %q from %s", truncateForLog(req.Username), ip)
+			c.Header("Retry-After", "60")
+			c.JSON(429, gin.H{"error": "Too many failed attempts — try again later"})
+			return
 		}
-		store.mu.RUnlock()
-		if !verifyPassword(req.Password, stored) {
-			// M2: rate-limit failed logins per source IP.
-			if loginFailed(c.ClientIP()) {
-				log.Printf("[AUTH] Login rate-limited for %q from %s", username, c.ClientIP())
-				c.Header("Retry-After", "60")
-				c.JSON(429, gin.H{"error": "Too many failed attempts — try again later"})
-				return
-			}
-			log.Printf("[AUTH] Failed login for %q from %s", username, c.ClientIP())
+		// S-4: an oversized password is never derived against at all. argon2's
+		// compression pass is linear in password bytes, so this one check caps
+		// the work a 10 MB body can force. No store read happens here, so it
+		// cannot leak account existence.
+		if len(req.Password) > maxPasswordBytes {
+			c.Header("Cache-Control", "no-store")
 			c.JSON(401, gin.H{"error": "Invalid username or password"})
 			return
 		}
+		username := strings.ToLower(strings.TrimSpace(req.Username))
+		// S-6: a malformed or oversized username still pays exactly one
+		// derivation (against the dummy hash) so response timing stays
+		// account-independent, and the raw value never reaches the store or a
+		// log line.
+		nameOK := validUsername(username)
+		store.mu.RLock()
+		rec := store.users[username]
+		stored := dummyHash // timing equalizer for unknown users (M2)
+		pv := 0
+		if rec != nil {
+			stored = rec.Argon2Hash
+			pv = rec.PwVersion
+		}
+		store.mu.RUnlock()
+		if !nameOK {
+			stored, pv = dummyHash, 0
+		}
+		ok, legacy := verifyPasswordLimited(req.Password, stored)
+		if !ok || !nameOK {
+			// Record only: the next attempt from this IP trips the
+			// loginLimited peek above, so the request that crosses the limit
+			// gets a plain 401 instead of a 429.
+			loginFailed(ip)
+			log.Printf("[AUTH] Failed login for %q from %s", truncateForLog(username), ip)
+			c.JSON(401, gin.H{"error": "Invalid username or password"})
+			return
+		}
+		if legacy {
+			// M3 upgrade-on-login: this hash predates the t=3 bump. Re-derive
+			// at the current cost (outside store.mu, under hashSem) and
+			// publish it, re-checking under the write lock that the stored
+			// hash did not change while the lock was released.
+			if newHash, herr := hashPasswordLimited(req.Password); herr == nil {
+				store.mu.Lock()
+				if cur := store.users[username]; cur != nil && cur.Argon2Hash == stored {
+					cur.Argon2Hash = newHash
+					if perr := store.persist(); perr != nil {
+						log.Printf("[AUTH] WARNING: could not persist upgraded hash for %q: %v", username, perr)
+					} else {
+						log.Printf("[AUTH] Upgraded %q password hash to argon2id t=%d", username, argon2TimeCost)
+					}
+				}
+				store.mu.Unlock()
+			}
+		}
 		exp := time.Now().Add(sessionTTL)
-		setSessionCookie(c, store.secret, username, exp)
-		log.Printf("[AUTH] Login: %s from %s", username, c.ClientIP())
+		setSessionCookie(c, store.secret, username, exp, pv)
+		log.Printf("[AUTH] Login: %s from %s", username, ip)
 		c.JSON(200, gin.H{"username": username})
 	})
 
@@ -1013,8 +1246,23 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 			Old  string `json:"old"`
 			Next string `json:"next"`
 		}
-		if err := c.ShouldBindJSON(&req); err != nil || len(req.Next) < 8 {
-			c.JSON(400, gin.H{"error": "next password must be at least 8 characters"})
+		// S-4/S-5: bound both fields — `next` keeps its 8-char floor and gains
+		// a byte cap, `old` gains the byte cap so a brute-force attempt cannot
+		// force an oversized derivation.
+		if err := c.ShouldBindJSON(&req); err != nil || len(req.Next) < 8 || len(req.Next) > maxPasswordBytes || len(req.Old) > maxPasswordBytes {
+			c.JSON(400, gin.H{"error": fmt.Sprintf("next password must be 8-%d characters", maxPasswordBytes)})
+			return
+		}
+		// S-5: a wrong old password used to cost one unthrottled argon2
+		// derivation per attempt, at any concurrency. Reuse the login limiter,
+		// keyed by USER rather than IP: the guess target is one account's
+		// current password, so spreading attempts across source IPs must not
+		// raise the budget.
+		cpKey := "pwchange:" + strings.ToLower(user)
+		if loginLimited(cpKey) {
+			c.Header("Cache-Control", "no-store")
+			c.Header("Retry-After", "60")
+			c.JSON(429, gin.H{"error": "Too many incorrect password attempts — try again later"})
 			return
 		}
 		// L10: read the existing hash under RLock, then run BOTH argon2id
@@ -1024,8 +1272,10 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 		store.mu.RLock()
 		rec := store.users[strings.ToLower(user)]
 		oldHash := ""
+		pv := 0
 		if rec != nil {
 			oldHash = rec.Argon2Hash
+			pv = rec.PwVersion
 		}
 		store.mu.RUnlock()
 		if oldHash == "" {
@@ -1033,7 +1283,9 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 			c.JSON(401, gin.H{"error": "Unknown user"})
 			return
 		}
-		if !verifyPassword(req.Old, oldHash) {
+		if ok, _ := verifyPasswordLimited(req.Old, oldHash); !ok {
+			loginFailed(cpKey) // record only; enforcement is the peek above
+			c.Header("Cache-Control", "no-store")
 			c.JSON(403, gin.H{"error": "Current password is incorrect"})
 			return
 		}
@@ -1053,12 +1305,21 @@ func setupAuthRoutes(api gin.IRouter, cfg *Config) *authContext {
 			return
 		}
 		rec.Argon2Hash = nextHash
+		// S-5: bump the password version so every cookie minted under the old
+		// password — i.e. every OTHER device — is rejected on its next request.
+		// The replacement hash is derived at the current cost, so this also
+		// upgrades a pre-bump (t=1) hash as a side effect.
+		rec.PwVersion = pv + 1
+		newPV := rec.PwVersion
 		err := store.persist()
 		store.mu.Unlock()
 		if err != nil {
 			c.JSON(500, gin.H{"error": "Failed to persist password change"})
 			return
 		}
+		// Re-issue THIS device's cookie with the bumped version so changing a
+		// password does not log out the very session that changed it.
+		setSessionCookie(c, store.secret, user, time.Now().Add(sessionTTL), newPV)
 		c.JSON(200, gin.H{"success": true})
 	})
 
@@ -1077,6 +1338,14 @@ func startAdminAPI(cfg *Config, store *authStore) {
 	}
 	ar := gin.New()
 	ar.Use(gin.Recovery())
+	// S-3: the :3001 engine registered nothing but Recovery, so it had none of
+	// the :3000 engine's safety middlewares. The body cap is the one that
+	// matters most: POST /api/admin/users fed an arbitrarily large password
+	// straight into argon2 (work is linear in password bytes). Admin user JSON
+	// is tiny, so 1 MB is generous. No rate limiter is added here: this
+	// listener is LAN + admin-session gated, and hashSem now bounds
+	// derivation cost regardless of caller.
+	ar.Use(MaxBodySize(1 << 20))
 	admin := ar.Group("/api/admin/users")
 	admin.Use(requireLAN(store))
 	admin.GET("", func(c *gin.Context) {
@@ -1104,16 +1373,39 @@ func startAdminAPI(cfg *Config, store *authStore) {
 			return
 		}
 		username := strings.ToLower(strings.TrimSpace(req.Username))
+		// S-3/S-6: apply the same rules /auth/register has always enforced.
+		// This endpoint previously accepted any password length (no ≥8 floor,
+		// no cap) and any username at all.
+		if !validUsername(username) {
+			c.JSON(400, gin.H{"error": "username must be 1-64 characters of a-z, 0-9, '_', '.' or '-' (lowercase)"})
+			return
+		}
+		if len(req.Password) < 8 || len(req.Password) > maxPasswordBytes {
+			c.JSON(400, gin.H{"error": fmt.Sprintf("password must be 8-%d characters", maxPasswordBytes)})
+			return
+		}
+		// S-3 (the full-server freeze primitive): the derivation used to run
+		// while holding store.mu.Lock(), so a single large password stalled
+		// every login and every gated request process-wide for its duration.
+		// Mirror the register handler: advisory duplicate check under RLock,
+		// hash OUTSIDE the lock under hashSem, authoritative re-check under
+		// the write lock.
+		store.mu.RLock()
+		_, dup := store.users[username]
+		store.mu.RUnlock()
+		if dup {
+			c.JSON(409, gin.H{"error": "Username already taken"})
+			return
+		}
+		pwHash, hashErr := hashPasswordLimited(req.Password)
+		if hashErr != nil {
+			c.JSON(500, gin.H{"error": "Failed to hash password"})
+			return
+		}
 		store.mu.Lock()
 		if _, exists := store.users[username]; exists {
 			store.mu.Unlock()
 			c.JSON(409, gin.H{"error": "Username already taken"})
-			return
-		}
-		pwHash, hashErr := hashPassword(req.Password)
-		if hashErr != nil {
-			store.mu.Unlock()
-			c.JSON(500, gin.H{"error": "Failed to hash password"})
 			return
 		}
 		store.users[username] = &userRecord{
@@ -1132,7 +1424,11 @@ func startAdminAPI(cfg *Config, store *authStore) {
 		c.JSON(201, gin.H{"username": username, "role": req.Role})
 	})
 	admin.DELETE("/:username", func(c *gin.Context) {
-		username := strings.ToLower(c.Param("username"))
+		// S-7: TrimSpace so "  bob  " resolves to the same record every other
+		// entry point uses; and only persist when something actually changed,
+		// so a DELETE for an unknown user no longer re-encrypts and rewrites
+		// the whole store on every miss.
+		username := strings.ToLower(strings.TrimSpace(c.Param("username")))
 		store.mu.Lock()
 		_, exists := store.users[username]
 		if exists && len(store.users) == 1 {
@@ -1140,15 +1436,14 @@ func startAdminAPI(cfg *Config, store *authStore) {
 			c.JSON(400, gin.H{"error": "Cannot remove the last user"})
 			return
 		}
-		if exists {
-			delete(store.users, username)
-		}
-		err := store.persist()
-		store.mu.Unlock()
 		if !exists {
+			store.mu.Unlock()
 			c.JSON(404, gin.H{"error": "Unknown user"})
 			return
 		}
+		delete(store.users, username)
+		err := store.persist()
+		store.mu.Unlock()
 		if err != nil {
 			c.JSON(500, gin.H{"error": "Failed to persist user store"})
 			return

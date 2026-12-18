@@ -75,11 +75,15 @@ type Config struct {
 	ThumbnailCacheMB           int      `json:"thumbnail_cache_mb"`             // Max total size of the on-disk thumbnail/responsive cache in MB; 0 = unlimited (default: 4096). The old hard 2 GiB cap evicted live thumbnails on large libraries, forcing repeated rebuilds.
 
 	// Write rate timeout settings
-	// If a client is downloading slower than MinWriteRateBytes/sec, the connection
-	// is terminated. This prevents stalled connections from consuming resources
-	// indefinitely while allowing fast media streams to run as long as needed.
-	WriteTimeoutSec   int `json:"write_timeout_sec"`    // Initial write deadline in seconds (default: 30); extended while data flows fast enough
-	MinWriteRateBytes int `json:"min_write_rate_bytes"` // Minimum bytes/sec to keep connection alive (default: 512000 = 500 KB/s)
+	// A connection is only terminated when it makes NO write progress during a
+	// check window after the grace period (stalled), or crawls below
+	// MinWriteRateBytes/sec for sustained windows. The floor is deliberately
+	// low: the point is to evict stalled/trickle hogs, not to kill mobile/WiFi
+	// clients legitimately streaming at 100-400 KB/s. A too-high floor killed
+	// real clients mid-download and took their whole keep-alive connection with
+	// them, which looked like "the whole server is slow" to the browser.
+	WriteTimeoutSec   int `json:"write_timeout_sec"`    // Grace period (seconds) before rate/stall enforcement starts (default: 30)
+	MinWriteRateBytes int `json:"min_write_rate_bytes"` // Minimum sustained bytes/sec before a *progressing* stream is killed (default: 51200 = 50 KB/s; 0 disables monitoring entirely)
 
 	// Responsive Image settings
 	ResponsiveBuckets []int `json:"responsive_buckets"` // Size buckets for responsive images (default: [320, 640, 768, 1024, 1280, 1536, 1920, 2048])
@@ -127,7 +131,25 @@ const mediaCacheControlPublic = "public, max-age=604800"
 // clients can version future requests for the same path. Never fails â€”
 // versioning is best-effort and stat errors are ignored on purpose.
 func setFileVersionHeaders(c *gin.Context, path string) {
+	// A ?v=<mtime>-stamped URL means the client already knows the mtime
+	// (it versions URLs from a previous X-File-Mtime) — skip the stat.
+	// On SMB that is one metadata round-trip saved per steady-state media
+	// request before the first byte of image data flows.
+	if c.Query("v") != "" {
+		return
+	}
 	if info, err := os.Stat(path); err == nil {
+		c.Header("X-File-Mtime", strconv.FormatInt(info.ModTime().Unix(), 10))
+	}
+}
+
+// setFileVersionHeadersFromInfo stamps X-File-Mtime from an already-fetched
+// FileInfo. On network mounts each stat is a 30-150ms metadata round-trip;
+// the media handlers already stat the file (404 check / Content-Length), so
+// re-stating it for the version header doubles the metadata cost per image
+// before a single byte of image data is sent.
+func setFileVersionHeadersFromInfo(c *gin.Context, info os.FileInfo) {
+	if info != nil {
 		c.Header("X-File-Mtime", strconv.FormatInt(info.ModTime().Unix(), 10))
 	}
 }
@@ -292,7 +314,11 @@ func saveConfig() error {
 	// the loser's rename then published the winner's bytes, or a half-written
 	// temp file was renamed by the other goroutine.
 	tmpPath := cacheTempPath(configFilePath)
-	if err := os.WriteFile(tmpPath, jsonData, 0644); err != nil {
+	// S-2: 0600, not 0644. This very file receives the auto-created Gotify app
+	// token (persistAppToken) and, when configured, the Discord bot token. On
+	// the Docker deploy the config is bind-mounted from the host, where 0644
+	// made those secrets world-readable to any local account.
+	if err := os.WriteFile(tmpPath, jsonData, 0600); err != nil {
 		return fmt.Errorf("write temp config: %w", err)
 	}
 	if err := os.Rename(tmpPath, configFilePath); err != nil {
@@ -344,7 +370,7 @@ func DefaultConfig() *Config {
 		MaxThumbnailMB:             100,
 		ThumbnailCacheMB:           4096,
 		WriteTimeoutSec:            30,
-		MinWriteRateBytes:          512000, // 500 KB/s â€” connections slower than this are terminated
+		MinWriteRateBytes:          51200, // 50 KB/s — stalled (zero-progress) or sub-floor trickle streams are terminated; progressing streams above it are left alone
 		ResponsiveBuckets:          []int{320, 640, 768, 1024, 1280, 1536, 1920, 2048},
 		EnablePreloading:           true,
 		PreloadDesktopDefault:      3,
@@ -971,7 +997,20 @@ func loadIndexIntoDB(cfg *Config, db *InMemoryDB, section string) (bool, error) 
 		}
 		for i := range idx.Files {
 			idx.Files[i].Section = section
-			db.SaveFile(idx.Files[i])
+		}
+		// Bulk-apply the parsed index in chunks. The old file-by-file
+		// db.SaveFile took one full write-lock (+ rev bump) per entry: on a
+		// 100k-file index that is 100k writer-preferring lock handoffs right
+		// when the server first comes up, starving every reader for the
+		// duration. Chunks of 5000 keep each acquisition brief so startup
+		// readers keep serving.
+		const indexLoadChunk = 5000
+		for start := 0; start < len(idx.Files); start += indexLoadChunk {
+			end := start + indexLoadChunk
+			if end > len(idx.Files) {
+				end = len(idx.Files)
+			}
+			db.SaveFiles(idx.Files[start:end])
 		}
 		// Migrate v1 indices in the background so the server can start
 		// listening immediately. Computing SHA-256 hashes for thousands of
@@ -1081,60 +1120,54 @@ func verifyImagesSection(cfg *Config, db *InMemoryDB, section, dir string) bool 
 	}
 	var removed []removedCandidate
 
-	for relPath, f := range snapshot {
-		fullPath := filepath.Join(dir, relPath)
-		info, err := os.Stat(fullPath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				removed = append(removed, removedCandidate{
-					relPath:   relPath,
-					file:      f,
-					parentDir: filepath.ToSlash(filepath.Dir(relPath)),
-					fullSize:  f.FileSize,
-				})
-			}
-			continue
+	// checkModified updates the batched-modify list when a file's mtime
+	// differs from the DB record. Used for both files seen in the walk and
+	// (fallback) files the walk never visited.
+	checkModified := func(f MediaFile, relPath, fullPath string, info os.FileInfo) {
+		if f.Mtime == info.ModTime().Unix() {
+			return
 		}
-
-		if f.Mtime != info.ModTime().Unix() {
-			pathTags := pathTagsFromDir(relPath)
-			folder := filepath.Base(filepath.Dir(fullPath))
-			num, tags := ParseFilename(info.Name(), folder)
-			tags = append(pathTags, tags...)
-			if f.Type == "video" {
-				tags = FilterTags([]string{folder})
-			}
-			// L11: hashing can fail transiently (file locked by an in-progress
-			// download, network drive hiccup). Blanking FileHash on the way
-			// through would permanently break rename detection and dedup
-			// bookkeeping for a file that is otherwise fine, so skip the whole
-			// update — including Mtime — and let the next verify pass retry.
-			newHash := computeFileHash(fullPath)
-			if newHash == "" {
-				log.Printf("[VERIFY] Warning: could not hash %s, keeping previous record this pass", relPath)
-				continue
-			}
-			f.Mtime = info.ModTime().Unix()
-			f.FileSize = info.Size()
-			f.Number = num
-			f.Tags = dedupeTags(tags)
-			f.FileHash = newHash
-			// Batch the write into the final apply splice below instead of
-			// SaveFile per modified file (each acquisition would re-open the
-			// reader-starvation window).
-			modifiedFiles = append(modifiedFiles, f)
-			modified++
+		pathTags := pathTagsFromDir(relPath)
+		folder := filepath.Base(filepath.Dir(fullPath))
+		num, tags := ParseFilename(info.Name(), folder)
+		tags = append(pathTags, tags...)
+		if f.Type == "video" {
+			tags = FilterTags([]string{folder})
 		}
-	}
-	// filesBySection entries with no matching db.files entry still need to be
-	// dropped from filesBySection so they don't linger.
-	for _, p := range orphanPaths {
-		removed = append(removed, removedCandidate{relPath: p})
+		// L11: hashing can fail transiently (file locked by an in-progress
+		// download, network drive hiccup). Blanking FileHash on the way
+		// through would permanently break rename detection and dedup
+		// bookkeeping for a file that is otherwise fine, so skip the whole
+		// update — including Mtime — and let the next verify pass retry.
+		newHash := computeFileHash(fullPath)
+		if newHash == "" {
+			log.Printf("[VERIFY] Warning: could not hash %s, keeping previous record this pass", relPath)
+			return
+		}
+		f.Mtime = info.ModTime().Unix()
+		f.FileSize = info.Size()
+		f.Number = num
+		f.Tags = dedupeTags(tags)
+		f.FileHash = newHash
+		// Batch the write into the final apply splice below instead of
+		// SaveFile per modified file (each acquisition would re-open the
+		// reader-starvation window).
+		modifiedFiles = append(modifiedFiles, f)
+		modified++
 	}
 
-	// Walk disk to find files not in the DB. We defer the actual insert to
-	// after rename matching so a renamed file's existing DB entry can be
-	// updated in place rather than deleted+reinserted.
+	// SINGLE traversal. filepath.Walk hands us disk FileInfo for every
+	// media file under the root in one pass — both the ones the DB knows
+	// (mtime compare) and the ones it doesn't (added candidates). The old
+	// code additionally did os.Stat for every indexed file (a second full
+	// library's worth of metadata round-trips, ~2x the IO per 10-min tick,
+	// worst on SMB where each stat is a network op).
+	//
+	// Snapshot entries the walk never visited are still individually
+	// stat-checked afterwards, so a timed-out walk, an unreadable
+	// subdirectory, or a file that appeared after the walk passed cannot
+	// masquerade as a delete — removal semantics stay exactly "stat says
+	// IsNotExist", same as before.
 	ctx, cancel := context.WithTimeout(context.Background(), scanTimeoutDuration())
 	defer cancel()
 	type addedCandidate struct {
@@ -1145,6 +1178,7 @@ func verifyImagesSection(cfg *Config, db *InMemoryDB, section, dir string) bool 
 		parentDir string
 	}
 	var added []addedCandidate
+	seen := make(map[string]bool, len(snapshot))
 	walkErr := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 		select {
 		case <-ctx.Done():
@@ -1160,18 +1194,54 @@ func verifyImagesSection(cfg *Config, db *InMemoryDB, section, dir string) bool 
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
-		if !existingPaths[rel] {
-			added = append(added, addedCandidate{
-				rel:       rel,
-				fullPath:  path,
-				info:      info,
-				parentDir: filepath.ToSlash(filepath.Dir(rel)),
-			})
+		if existingPaths[rel] {
+			seen[rel] = true
+			if f, ok := snapshot[rel]; ok {
+				checkModified(f, rel, path, info)
+			}
+			return nil
 		}
+		added = append(added, addedCandidate{
+			rel:       rel,
+			fullPath:  path,
+			info:      info,
+			parentDir: filepath.ToSlash(filepath.Dir(rel)),
+		})
 		return nil
 	})
 	if walkErr != nil {
 		log.Printf("[VERIFY] Error walking directory %s: %v", dir, walkErr)
+	}
+
+	// Anything in the snapshot the walk did not visit: deleted, hidden
+	// under an unreadable/unreached subtree, or missed because the walk
+	// timed out. Confirm with a direct stat (the common case — everything
+	// present and unchanged — costs zero extra stats here) and apply the
+	// same mtime-diff handling the walk would have.
+	for relPath, f := range snapshot {
+		if seen[relPath] {
+			continue
+		}
+		fullPath := filepath.Join(dir, relPath)
+		info, err := os.Stat(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				removed = append(removed, removedCandidate{
+					relPath:   relPath,
+					file:      f,
+					parentDir: filepath.ToSlash(filepath.Dir(relPath)),
+					fullSize:  f.FileSize,
+				})
+			}
+			continue
+		}
+		checkModified(f, relPath, fullPath, info)
+	}
+
+	// filesBySection entries with no matching db.files entry still need to be
+	// dropped from filesBySection so they don't linger.
+	for _, p := range orphanPaths {
+		removed = append(removed, removedCandidate{relPath: p})
 	}
 
 	// Compute hashes for added files so we can match renames. Hashes are
@@ -1834,6 +1904,20 @@ type InMemoryDB struct {
 	// that could serve stale pages forever.
 	rev atomic.Uint64
 
+	// sortedQueryCache memoizes the FULL sorted file list per
+	// (section, sortMode), keyed on rev. Gallery pagination, ETag
+	// revalidation after a scan's rev bump, and plain re-opens all re-query
+	// the same (section, sort) combination, and every request used to copy
+	// the whole section and O(n log n)-sort it under the RLock. Entries are
+	// treated as read-only; QueryFiles hands callers private copies.
+	sortedQueryMu    sync.Mutex
+	sortedQueryCache map[string]sortedQueryBatch
+
+	// tagStatsCache memoizes per-section GetTagStats by rev — the tag bar
+	// hits /tags/stats and /tags/autocomplete on every keystroke.
+	tagStatsMu    sync.Mutex
+	tagStatsCache map[string]tagStatsBatch
+
 	// pathCollisions records paths already warned about (M12), so a repeated
 	// scan of a library that genuinely has the same relative path in two
 	// sections logs the problem once instead of once per file per scan.
@@ -1864,7 +1948,22 @@ func NewInMemoryDB() *InMemoryDB {
 		scanning:        make(map[string]bool),
 		lastReindex:     make(map[string]reindexResult),
 		pathCollisions:  make(map[string]bool),
+		sortedQueryCache: make(map[string]sortedQueryBatch),
+		tagStatsCache:    make(map[string]tagStatsBatch),
 	}
+}
+
+// sortedQueryBatch is a rev-versioned memo of the full sorted file list for
+// one (section, sortMode) key. Files are shared; never mutate in place.
+type sortedQueryBatch struct {
+	rev   uint64
+	files []MediaFile
+}
+
+// tagStatsBatch is a rev-versioned memo of one section's tag stats.
+type tagStatsBatch struct {
+	rev   uint64
+	stats []TagStat
 }
 
 func (db *InMemoryDB) SaveFile(f MediaFile) {
@@ -2356,11 +2455,22 @@ func (db *InMemoryDB) GetFileSection(path string) string {
 
 // GetTagStats returns tag counts sorted by frequency.
 // If section is non-empty, only counts files belonging to that section.
+// Results are served from a rev-versioned per-section memo: the tag bar
+// hits this (directly and via AutocompleteTags) on every keystroke, and
+// the full iterate-every-tag-x-every-path + sort used to run per request.
 func (db *InMemoryDB) GetTagStats(section string) []TagStat {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
+	rev := db.rev.Load()
+
+	db.tagStatsMu.Lock()
+	defer db.tagStatsMu.Unlock()
+	if batch, ok := db.tagStatsCache[section]; ok && batch.rev == rev {
+		out := make([]TagStat, len(batch.stats))
+		copy(out, batch.stats)
+		return out
+	}
 
 	// If filtering by section, build a set of paths in that section for O(1) lookup
+	db.mu.RLock()
 	var sectionPaths map[string]bool
 	if section != "" {
 		sectionPaths = db.filesBySection[section]
@@ -2386,6 +2496,7 @@ func (db *InMemoryDB) GetTagStats(section string) []TagStat {
 			})
 		}
 	}
+	db.mu.RUnlock()
 
 	// Sort by count descending, then by name
 	sort.Slice(stats, func(i, j int) bool {
@@ -2395,7 +2506,71 @@ func (db *InMemoryDB) GetTagStats(section string) []TagStat {
 		return stats[i].Tag < stats[j].Tag
 	})
 
-	return stats
+	db.tagStatsCache[section] = tagStatsBatch{rev: rev, stats: stats}
+
+	out := make([]TagStat, len(stats))
+	copy(out, stats)
+	return out
+}
+
+// sortMediaFiles sorts in place per the gallery sort modes, mirroring the
+// client's filterAndSortFiles, with a stable path tiebreaker so offset
+// pagination never drops/duplicates items.
+func sortMediaFiles(files []MediaFile, sortMode string) {
+	if sortMode == "number_asc" {
+		sort.Slice(files, func(i, j int) bool {
+			ni, nj := 0, 0
+			if files[i].Number != nil {
+				ni = *files[i].Number
+			}
+			if files[j].Number != nil {
+				nj = *files[j].Number
+			}
+			if ni != nj {
+				return ni < nj
+			}
+			return files[i].Path < files[j].Path
+		})
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		if files[i].Mtime != files[j].Mtime {
+			return files[i].Mtime > files[j].Mtime
+		}
+		return files[i].Path < files[j].Path
+	})
+}
+
+// sortedSectionFiles returns the full section file list sorted per sortMode,
+// served from a rev-versioned memo. On a cache miss the snapshot is gathered
+// under a short RLock and the O(n log n) sort runs OUTSIDE any DB lock, so a
+// gallery request can never hold readers hostage behind another request's
+// sort. Callers receive a private copy safe for in-place filtering.
+func (db *InMemoryDB) sortedSectionFiles(section, sortMode string) []MediaFile {
+	rev := db.rev.Load()
+	key := section + "|" + sortMode
+
+	db.sortedQueryMu.Lock()
+	batch, ok := db.sortedQueryCache[key]
+	if !ok || batch.rev != rev {
+		db.mu.RLock()
+		paths := db.filesBySection[section]
+		all := make([]MediaFile, 0, len(paths))
+		for p := range paths {
+			if f, exists := db.files[p]; exists {
+				all = append(all, f)
+			}
+		}
+		db.mu.RUnlock()
+		sortMediaFiles(all, sortMode)
+		batch = sortedQueryBatch{rev: rev, files: all}
+		db.sortedQueryCache[key] = batch
+	}
+	db.sortedQueryMu.Unlock()
+
+	out := make([]MediaFile, len(batch.files))
+	copy(out, batch.files)
+	return out
 }
 
 // QueryFiles returns the files of a section after server-side tag / free-text
@@ -2404,13 +2579,12 @@ func (db *InMemoryDB) GetTagStats(section string) []TagStat {
 // only what is visible instead of the entire library on every section switch.
 // The returned slice's order is the final sort order.
 func (db *InMemoryDB) QueryFiles(section, tag, search string, favorites map[string]bool, sortMode string) []MediaFile {
-	db.mu.RLock()
-	defer db.mu.RUnlock()
-
 	var candidates []MediaFile
 	if tag != "" {
+		db.mu.RLock()
 		paths, ok := db.tags[strings.ToLower(tag)]
 		if !ok {
+			db.mu.RUnlock()
 			return nil
 		}
 		sectionPaths := db.filesBySection[section]
@@ -2427,14 +2601,15 @@ func (db *InMemoryDB) QueryFiles(section, tag, search string, favorites map[stri
 				candidates = append(candidates, f)
 			}
 		}
+		db.mu.RUnlock()
 	} else {
-		paths := db.filesBySection[section]
-		candidates = make([]MediaFile, 0, len(paths))
-		for p := range paths {
-			if f, exists := db.files[p]; exists {
-				candidates = append(candidates, f)
-			}
-		}
+		// Untagged gallery: served from the rev-keyed sorted memo. The old
+		// path copied every file and sorted under one RLock per request —
+		// with a 100k+ library that is 100-300ms of CPU serialized against
+		// scan write-locks, and every rev bump (scan/verify/tag edit)
+		// invalidated every ETag at once, so a scan's aftermath was a
+		// stampede of full copy+sort requests.
+		candidates = db.sortedSectionFiles(section, sortMode)
 	}
 
 	if search != "" {
@@ -2468,29 +2643,10 @@ func (db *InMemoryDB) QueryFiles(section, tag, search string, favorites map[stri
 		candidates = filtered
 	}
 
-	// Sort orders mirror the client's filterAndSortFiles, with a stable
-	// path tiebreaker so offset pagination never drops/duplicates items.
-	if sortMode == "number_asc" {
-		sort.Slice(candidates, func(i, j int) bool {
-			ni, nj := 0, 0
-			if candidates[i].Number != nil {
-				ni = *candidates[i].Number
-			}
-			if candidates[j].Number != nil {
-				nj = *candidates[j].Number
-			}
-			if ni != nj {
-				return ni < nj
-			}
-			return candidates[i].Path < candidates[j].Path
-		})
-	} else {
-		sort.Slice(candidates, func(i, j int) bool {
-			if candidates[i].Mtime != candidates[j].Mtime {
-				return candidates[i].Mtime > candidates[j].Mtime
-			}
-			return candidates[i].Path < candidates[j].Path
-		})
+	// The untagged path is already sorted by the memo; only the tag-filtered
+	// path still needs the (bounded) sort here.
+	if tag != "" {
+		sortMediaFiles(candidates, sortMode)
 	}
 
 	return candidates
@@ -2989,33 +3145,42 @@ func rescanSection(cfg *Config, section, dir string, db *InMemoryDB) {
 		log.Printf("[RESCAN] Completed %s: %d folders (%v)", section, len(folders), time.Since(start))
 	}
 
+	if err := saveSectionIndex(cfg, db, section); err != nil {
+		log.Printf("[RESCAN] Failed to save index for %s: %v", section, err)
+	}
+
+	// Notifications fire in the background. A dead or rate-limited notifier
+	// costs ~10-20s per series (gotify postMessage + re-auth retry, Discord
+	// lazy Start with two 15s HTTP timeouts, 429 backoff); the old inline
+	// loop kept scan handlers pinned for minutes on "new chapter" floods,
+	// holding an API limiter slot and (for the synchronous scan handler)
+	// the client's request open for the entire backlog. The index is
+	// already saved; the response never waits on network pushes.
 	if notifiersActive && isMangaSection {
-		if section == SectionHManga && prevArchiveState != nil {
-			currentArchiveState := getHMangaArchiveSnapshot(dir)
-			newArchives := diffHMangaArchives(prevArchiveState, currentArchiveState)
-			notifyNewArchives(newArchives, section, gn, dn)
-		} else {
-			currentFolders := db.GetMangaFolders(section)
-			newChapters := diffMangaChapters(prevMangaState, currentFolders, section)
-			if len(newChapters) > 0 {
-				grouped := make(map[string][]string)
-				for _, nc := range newChapters {
-					grouped[nc.Series] = append(grouped[nc.Series], nc.Chapter)
-				}
-				for series, chapters := range grouped {
-					if gn != nil {
-						gn.NotifyBatch(series, section, chapters)
+		go func() {
+			if section == SectionHManga && prevArchiveState != nil {
+				currentArchiveState := getHMangaArchiveSnapshot(dir)
+				newArchives := diffHMangaArchives(prevArchiveState, currentArchiveState)
+				notifyNewArchives(newArchives, section, gn, dn)
+			} else {
+				currentFolders := db.GetMangaFolders(section)
+				newChapters := diffMangaChapters(prevMangaState, currentFolders, section)
+				if len(newChapters) > 0 {
+					grouped := make(map[string][]string)
+					for _, nc := range newChapters {
+						grouped[nc.Series] = append(grouped[nc.Series], nc.Chapter)
 					}
-					if dn != nil {
-						dn.NotifyBatch(series, section, chapters)
+					for series, chapters := range grouped {
+						if gn != nil {
+							gn.NotifyBatch(series, section, chapters)
+						}
+						if dn != nil {
+							dn.NotifyBatch(series, section, chapters)
+						}
 					}
 				}
 			}
-		}
-	}
-
-	if err := saveSectionIndex(cfg, db, section); err != nil {
-		log.Printf("[RESCAN] Failed to save index for %s: %v", section, err)
+		}()
 	}
 
 	// Bulk-warm the thumbnail disk cache for this section after every scan
@@ -3031,11 +3196,7 @@ func rescanSection(cfg *Config, section, dir string, db *InMemoryDB) {
 			return
 		}
 		log.Printf("[THUMB] Pre-warming %d thumbnails for %s", audit.Missing, section)
-		for _, file := range audit.MissingFiles {
-			if err := GenerateThumbnail(file.Path, section); err != nil {
-				log.Printf("[THUMB GEN ERROR] %s: %v", file.Path, err)
-			}
-		}
+		prewarmThumbnails(thumbnailPool, section, audit.MissingFiles)
 		log.Printf("[THUMB] Pre-warm complete for %s", section)
 	}()
 }
@@ -3079,7 +3240,20 @@ func startPeriodicRescan(cfg *Config, db *InMemoryDB, initialWait time.Duration)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 
+		// Cache culls (CullDeletedSources: full recursive cache-tree walk;
+		// EnforceSizeCap: walk + stat + sort of every cache entry, incl.
+		// responsive/ and .ph) used to run at full verify frequency, piling
+		// a second full-tree IO storm on top of the verify walk every tick.
+		// Reaping orphaned/over-cap thumbnails is not a 10-minute concern —
+		// run the culls roughly hourly (scaled to the configured interval)
+		// while verify keeps its original cadence.
+		cullEvery := int(time.Hour / interval)
+		if cullEvery < 1 {
+			cullEvery = 1
+		}
+		tickNum := 0
 		for range ticker.C {
+			tickNum++
 			// L17: snapshot the section map under configMu rather than
 			// iterating the live shared *Config. Today Directories is never
 			// mutated at runtime, but a runtime config write while this loop
@@ -3102,7 +3276,7 @@ func startPeriodicRescan(cfg *Config, db *InMemoryDB, initialWait time.Duration)
 				// unnecessary archive entries every rescan interval.
 				verifySection(cfg, db, section)
 			}
-			if thumbnailPool != nil {
+			if thumbnailPool != nil && tickNum%cullEvery == 0 {
 				if deleted := thumbnailPool.CullDeletedSources(db); deleted > 0 {
 					log.Printf("[CACHE CULL] Removed %d orphaned thumbnail(s) for deleted sources", deleted)
 				}
@@ -3302,6 +3476,16 @@ func (w *minWriteRateWriter) Write(data []byte) (int, error) {
 }
 
 func (w *minWriteRateWriter) WriteString(s string) (int, error) {
+	// M11: same dead-flag check as Write. gin (and json/html render helpers)
+	// reach for io.WriteStringReader/WriteString on the hot path, so a
+	// hijacked-and-closed connection could otherwise still be handed bytes.
+	w.mu.Lock()
+	if w.dead {
+		w.mu.Unlock()
+		return 0, fmt.Errorf("connection closed by slow-client monitor")
+	}
+	w.mu.Unlock()
+
 	n, err := w.ResponseWriter.WriteString(s)
 	if err != nil {
 		return n, err
@@ -3339,19 +3523,22 @@ func (w *minWriteRateWriter) checkRateLocked() bool {
 	return bytesPerSec >= float64(w.minRate)
 }
 
-// MinWriteRateMiddleware returns a Gin middleware that enforces a minimum
-// write rate for all responses. If the client is downloading below the
-// configured minimum rate (default 500 KB/s), the connection is terminated.
-// This allows fast media streams to run indefinitely while preventing
-// stalled or extremely slow connections from consuming server resources.
+// MinWriteRateMiddleware returns a Gin middleware that evicts stalled or
+// trickle connections. A connection is terminated when, after the initial
+// grace period (WriteTimeoutSec, default 30s), it either makes NO progress
+// during a 3s check window (stalled) or sustains a rate below
+// MinWriteRateBytes/sec (default 50 KB/s). Streams that are progressing
+// above the floor — including slow mobile/WiFi downloads — are never killed,
+// regardless of how long they run. The kill path hijacks and closes the
+// connection; that is only acceptable for stalled/trickle streams (which
+// carry nothing else), and only happens on true non-progress.
 //
 // The middleware wraps the ResponseWriter with rate tracking and uses a
-// background goroutine to periodically check if data is flowing above
-// the minimum rate. Connections below the threshold are terminated.
+// background goroutine to periodically check if data is flowing.
 //
-// During an initial grace period (WriteTimeoutSec, default 30s), handlers
-// that haven't written any data yet are given a pass â€” they may be doing
-// computation before producing output (e.g., directory scanning).
+// During the grace period, handlers that haven't written any data yet are
+// given a pass — they may be doing computation before producing output
+// (e.g., directory scanning).
 func MinWriteRateMiddleware(minRateBytesPerSec int, initialTimeout time.Duration) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if minRateBytesPerSec <= 0 {
@@ -4269,9 +4456,43 @@ type ThumbnailAuditResult struct {
 	MissingFiles []MediaFile         `json:"missing_files,omitempty"`
 }
 
+// /thumbnails/status audit cache — the audit is expensive (3 stats per file
+// + full cache walk + all-sections keep set), so the handler serves the last
+// completed result and refreshes in the background (see the handler).
+const thumbStatusTTL = 60 * time.Second
+
+type thumbStatusEntry struct {
+	result ThumbnailAuditResult
+	at     time.Time
+}
+
+var (
+	thumbStatusMu    sync.Mutex
+	thumbStatusCache = map[string]thumbStatusEntry{}
+	thumbStatusBusy  = map[string]bool{}
+)
+
+// computeThumbStatus runs the expensive full audit; callers decide whether it
+// happens inline (first poll) or in a refresh goroutine (later polls).
+func computeThumbStatus(section string, db *InMemoryDB) ThumbnailAuditResult {
+	result, _ := thumbnailPool.AuditSection(section, db)
+	// Orphan detection uses the ALL-sections keep set (single shared cache
+	// namespace). A per-section keep set wrongly reports every other
+	// section's thumbs as orphans - the bogus "116k orphans" count. Report
+	// a capped sample; the count stays exact.
+	orphans := thumbnailPool.FindOrphans(section, db, buildAllSectionsKeepSet(db))
+	result.Orphaned = len(orphans)
+	if len(orphans) > 100 {
+		result.Orphans = orphans[:100]
+	} else {
+		result.Orphans = orphans
+	}
+	return result
+}
+
 type ThumbnailPool struct {
-	queue        chan ThumbnailJob // responsive-bucket jobs (workers-1 consumers)
-	thumbQueue   chan ThumbnailJob // bucket-0 thumbnail jobs (1 dedicated consumer)
+	queue        chan ThumbnailJob // responsive-bucket jobs (remaining workers)
+	thumbQueue   chan ThumbnailJob // bucket-0 thumbnail jobs (dedicated worker subset)
 	workers      int
 	cacheDir     string
 	cacheHits    atomic.Uint64
@@ -4310,10 +4531,10 @@ func NewThumbnailPool(workers int, cacheDir string) *ThumbnailPool {
 	if workers <= 0 {
 		workers = 5
 	}
-	// Two queues partition the workers: exactly one consumes bucket-0
-	// thumbnail jobs, the rest consume responsive-bucket jobs. This keeps a
+	// Two queues partition the workers: the bucket-0 thumbnail tier gets at
+	// least 2 workers, the rest consume responsive-bucket jobs. This keeps a
 	// flood of responsive jobs from starving thumbnails and caps how many
-	// huge originals the thumbnail tier decodes at once (1).
+	// huge originals the thumbnail tier decodes at once.
 	tp := &ThumbnailPool{
 		queue:      make(chan ThumbnailJob, 1000),
 		thumbQueue: make(chan ThumbnailJob, 1000),
@@ -4326,9 +4547,29 @@ func NewThumbnailPool(workers int, cacheDir string) *ThumbnailPool {
 }
 
 func (tp *ThumbnailPool) Start() {
-	tp.wg.Add(1)
-	go tp.thumbWorker()
-	for i := 0; i < tp.workers-1; i++ {
+	// Two queues partition the workers: the bucket-0 thumbnail tier gets at
+	// least 2 workers (half the pool), the rest serve responsive-bucket jobs.
+	// This keeps a flood of responsive jobs from starving thumbnails, caps how
+	// many huge originals the thumbnail tier decodes at once, AND keeps a
+	// single slow decode (ffmpeg rescue, video probe, dead SMB mount) from
+	// serializing every gallery page behind one worker — with a cold cache a
+	// 50-image page at >2s per thumb means every request exceeds the 2s poll
+	// window and the client falls into 202 retry churn.
+	thumbWorkers := tp.workers / 2
+	if thumbWorkers < 2 {
+		thumbWorkers = 2
+	}
+	if tp.workers <= 2 {
+		thumbWorkers = 1 // degenerate config: at workers==2 this keeps 1 thumb + 1 responsive worker; at workers==1 the lone worker can only serve the thumbnail queue
+	}
+	if thumbWorkers > tp.workers {
+		thumbWorkers = tp.workers
+	}
+	for i := 0; i < thumbWorkers; i++ {
+		tp.wg.Add(1)
+		go tp.thumbWorker()
+	}
+	for i := thumbWorkers; i < tp.workers; i++ {
 		tp.wg.Add(1)
 		go tp.worker(i)
 	}
@@ -4946,6 +5187,76 @@ func (tp *ThumbnailPool) EnforceSizeCap(capBytes int64) int {
 	return deleted
 }
 
+// Dead-mount watchdog. os.Stat / image decode on a hard-hung network share
+// (dead SMB session, spun-down NAS) are un-cancelable syscalls: a watchdog
+// goroutine can time out but cannot kill the blocked call. Rather than let
+// that job hold a thumbnail worker (or, before this, THE single bucket-0
+// worker) forever — which degraded every gallery in every section to 202s
+// until restart — a timed-out probe marks its SECTION in backoff, so later
+// jobs for the same section fail fast. The leaked probe goroutine resumes
+// (or stays blocked) until the OS gives up on the mount, at worst lifting
+// the cooldown early — self-healing once the share answers again.
+const (
+	sourceProbeTimeout  = 15 * time.Second
+	sourceDecodeTimeout = 30 * time.Second
+	sourceCooldown      = 60 * time.Second
+)
+
+var (
+	sectionDownMu    sync.Mutex
+	sectionDownUntil map[string]time.Time
+)
+
+func sectionUnresponsive(section string) bool {
+	sectionDownMu.Lock()
+	defer sectionDownMu.Unlock()
+	if sectionDownUntil == nil {
+		return false
+	}
+	t, ok := sectionDownUntil[section]
+	if !ok {
+		return false
+	}
+	if time.Now().Before(t) {
+		return true
+	}
+	delete(sectionDownUntil, section)
+	return false
+}
+
+func markSectionUnresponsive(section, reason string) {
+	sectionDownMu.Lock()
+	if sectionDownUntil == nil {
+		sectionDownUntil = make(map[string]time.Time)
+	}
+	sectionDownUntil[section] = time.Now().Add(sourceCooldown)
+	sectionDownMu.Unlock()
+	log.Printf("[THUMB] %s: %s — treating section sources as unresponsive for %v (dead mount?)", section, reason, sourceCooldown)
+}
+
+// probeSectionSource runs a potentially-hanging source syscall on its own
+// goroutine with a watchdog. On timeout the section enters backoff and the
+// caller gets an error immediately instead of blocking the worker.
+func probeSectionSource[T any](section, label string, timeout time.Duration, fn func() (T, error)) (T, error) {
+	type probeRes struct {
+		v   T
+		err error
+	}
+	done := make(chan probeRes, 1)
+	go func() {
+		v, err := fn()
+		done <- probeRes{v, err}
+	}()
+	select {
+	case r := <-done:
+		return r.v, r.err
+	case <-time.After(timeout):
+		markSectionUnresponsive(section, fmt.Sprintf("%s blocked >%v", label, timeout))
+		var zero T
+		return zero, fmt.Errorf("source %s timed out after %v", label, timeout)
+	}
+}
+
 func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, error) {
 	// Snapshot config once under the lock; thumbnail workers run in background
 	// goroutines and must not race a concurrent config writer.
@@ -4960,7 +5271,16 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 	}
 
 	originalPath := filepath.Join(dir, job.OriginalPath)
-	if _, err := os.Stat(originalPath); err != nil {
+	// Dead-mount guard: everything below touches the source with plain,
+	// un-cancelable syscalls. If the share is hard-hung, fail fast (and
+	// back the whole section off) instead of losing a worker forever.
+	if sectionUnresponsive(job.Section) {
+		return "", 0, fmt.Errorf("sources for section %s are in dead-mount backoff", job.Section)
+	}
+	if _, err := probeSectionSource(job.Section, "stat", sourceProbeTimeout, func() (struct{}, error) {
+		_, err := os.Stat(originalPath)
+		return struct{}{}, err
+	}); err != nil {
 		return "", 0, err
 	}
 
@@ -5207,12 +5527,18 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 		// This is a hard failure rather than falling through to the ffmpeg
 		// rescue below: ffmpeg allocates full-frame buffers too, so "rescuing"
 		// a bomb just moves the OOM into a child process.
-		if sizeErr := checkDecodeSize(originalPath); sizeErr != nil {
-			log.Printf("[THUMB] Refusing to decode oversized source %s: %v", job.OriginalPath, sizeErr)
+		// Both the header read and the decode are watchdogged: either can
+		// hang un-cancelably on a dead mount.
+		if _, sizeErr := probeSectionSource(job.Section, "decode-header", sourceProbeTimeout, func() (struct{}, error) {
+			return struct{}{}, checkDecodeSize(originalPath)
+		}); sizeErr != nil {
+			log.Printf("[THUMB] Source header check failed (oversized or mount hang) for %s: %v", job.OriginalPath, sizeErr)
 			return "", 0, sizeErr
 		}
 
-		src, err := imaging.Open(originalPath)
+		src, err := probeSectionSource(job.Section, "decode", sourceDecodeTimeout, func() (image.Image, error) {
+			return imaging.Open(originalPath)
+		})
 		if err != nil {
 			// Go's imaging stack can't decode this file (odd JPEG chroma
 			// subsampling it rejects, a format it doesn't know) but ffmpeg
@@ -5477,6 +5803,56 @@ func (tp *ThumbnailPool) GetStats() (hits, misses uint64) {
 }
 
 // GenerateThumbnail generates a thumbnail for a specific file synchronously
+// prewarmQueueLowWater is the bucket-0 queue depth at which bulk pre-warm
+// stops feeding and waits: warm-up jobs must interleave with interactive
+// requests, not occupy every slot so a real user thumbnail queues behind
+// hours of background work.
+const prewarmQueueLowWater = 32
+
+// prewarmThumbnails feeds an audit's missing files to the pool in the
+// background without ever blocking on individual decodes. The old pattern —
+// a serial loop calling GenerateThumbnail (Submit + 60s wait) — meant one
+// stalled SMB file blocked the entire batch for a minute at a time, queued
+// user thumbnails behind the whole remaining backlog, and ignored shutdown.
+// Here jobs go through TrySubmit (so pool-level dedup applies), the loop
+// throttles itself while the queue is deeper than the low-water mark (so
+// user requests interleave), and shutdown exits promptly.
+func prewarmThumbnails(pool *ThumbnailPool, section string, files []MediaFile) {
+	if pool == nil || len(files) == 0 {
+		return
+	}
+	throttled := false
+	for _, file := range files {
+		for {
+			if pool.shuttingDown.Load() {
+				return
+			}
+			if l := len(pool.thumbQueue); l > prewarmQueueLowWater {
+				if !throttled {
+					log.Printf("[THUMB] Pre-warm throttled for %s (%d queued)", section, l)
+					throttled = true
+				}
+				time.Sleep(500 * time.Millisecond)
+				continue
+			}
+			break
+		}
+		if err := pool.TrySubmit(ThumbnailJob{
+			OriginalPath: file.Path,
+			Section:      section,
+			Bucket:       0,
+			Result:       make(chan ThumbnailResult, 1),
+		}); err != nil {
+			if strings.Contains(err.Error(), "shutting down") {
+				return
+			}
+			// Full queue right at the check: brief pause, then re-enter throttle.
+			time.Sleep(200 * time.Millisecond)
+		}
+		throttled = false
+	}
+}
+
 func GenerateThumbnail(relPath, section string) error {
 	if thumbnailPool == nil {
 		return fmt.Errorf("thumbnail pool not initialized")
@@ -7446,10 +7822,34 @@ func main() {
 		defer f.Close()
 
 		// Redirect stdout and stderr to log file. The ring stays installed as
-		// the log output; the file becomes its forwarding target.
-		setLogRingOutput(f)
+		// the log output; the buffer becomes its forwarding target. The old
+		// unbuffered pass-through made every log line (including the 401
+		// reject path, under the ring's mutex) a blocking write() syscall —
+		// a cookie-spamming client serialized every logging handler behind
+		// raw syscalls. Tray mode already buffers; daemon mode now does too,
+		// with a 1s flush so tail/crash visibility stays reasonable.
+		daemonLogBuf := newSyncBufferedWriter(f, 64*1024)
+		setLogRingOutput(daemonLogBuf)
 		os.Stdout = f
 		os.Stderr = f
+
+		daemonLogFlushStop := make(chan struct{})
+		daemonLogFlushDone := make(chan struct{})
+		go func() {
+			t := time.NewTicker(time.Second)
+			defer t.Stop()
+			for {
+				select {
+				case <-t.C:
+					_ = daemonLogBuf.Flush()
+				case <-daemonLogFlushStop:
+					_ = daemonLogBuf.Flush()
+					close(daemonLogFlushDone)
+					return
+				}
+			}
+		}()
+		defer func() { close(daemonLogFlushStop); <-daemonLogFlushDone }() // runs before f.Close (LIFO)
 
 		log.Printf("[DAEMON] Server started in daemon mode, logging to %s", *logfile)
 	}
@@ -7699,6 +8099,13 @@ func main() {
 	// Init rate limiter and connection limiter
 	rateLimiter := NewRateLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst)
 	connLimiter := NewConnectionLimiter(cfg.MaxConcurrent)
+	// Separate slot pool for media/thumbnail streaming routes. With ONE
+	// shared pool, a cold-gallery scroll (40+ concurrent thumb requests,
+	// each holding a slot through the 2s generation poll and the stream
+	// itself) starved metadata traffic — gallery paging, auth, tag bar —
+	// into 5s waits and 503s. Media can no longer starve metadata because
+	// they draw from different pools.
+	mediaConnLimiter := NewConnectionLimiter(cfg.MaxConcurrent)
 
 	// Startup: index loading and scanning strategy based on index_on_startup config:
 	//   "always"   â€” Load index first, verify in background (fast startup)
@@ -7956,9 +8363,10 @@ func main() {
 	// Connection limiting is applied ONLY to the API group (not static files/media)
 	// so that long-lived media streaming connections don't exhaust the semaphore
 	// and block new clients from connecting.
-	// MinWriteRateMiddleware enforces a minimum download speed on ALL routes.
-	// Connections receiving data at â‰¥ 500 KB/s stay alive indefinitely, while
-	// stalled/slow connections are terminated to free server resources.
+	// MinWriteRateMiddleware evicts stalled or trickle connections on ALL
+	// routes: connections that stop writing entirely (after the grace period)
+	// or crawl below MinWriteRateBytes/sec (default 50 KB/s) are terminated to
+	// free server resources. Progressing streams are never killed.
 	r.Use(SecurityHeadersMiddleware())
 	r.Use(SetupCORS(cfg))
 	r.Use(MaxBodySize(int64(cfg.MaxRequestMB) * 1024 * 1024))
@@ -7977,8 +8385,9 @@ func main() {
 		c.File(filepath.Join(execDir, "web", "index.html"))
 	})
 
-	// API Routes â€” connection-limited so that long-running media streams
-	// don't prevent API requests from being served.
+	// API Routes — connection-limited. Metadata endpoints share connLimiter;
+	// the four streaming routes below register on mediaAPI with their own
+	// mediaConnLimiter pool so bulk media fetches can't starve them.
 	api := r.Group("/api")
 	{
 		api.Use(ConnectionLimitMiddleware(connLimiter, time.Duration(cfg.ConnLimitAcquireTimeoutSec)*time.Second))
@@ -7992,6 +8401,15 @@ func main() {
 		if authCtx.enabled {
 			startAdminAPI(cfg, authCtx.store)
 		}
+
+		// Streaming sibling group: same /api prefix and same auth gates, but
+		// a dedicated connection-limit pool. /thumbnail/*path and
+		// /media/*path hold their slot for the whole (2s poll + response
+		// stream) lifetime; isolating them keeps gallery/auth/tag requests
+		// serveable no matter how many originals are transferring.
+		mediaAPI := r.Group("/api")
+		mediaAPI.Use(ConnectionLimitMiddleware(mediaConnLimiter, time.Duration(cfg.ConnLimitAcquireTimeoutSec)*time.Second))
+		mediaAPI.Use(ValidateSection(cfg))
 
 		// Series info endpoint
 		api.GET("/series-info", authCtx.readGate(), func(c *gin.Context) {
@@ -8177,39 +8595,46 @@ func main() {
 			db.SetScanning(section, false)
 			log.Printf("[SCAN] Completed %s in %v", section, time.Since(start))
 
-			// Send notifications for new manga chapters. Use the snapshot taken
-			// before the scan; if a toggle disabled a notifier mid-scan, its
-			// NotifyBatch no-ops via isReady()/Enabled.
-			if notifiersActive && isMangaSection && scanErr == nil {
-				if section == SectionHManga && prevArchiveState != nil {
-					currentArchiveState := getHMangaArchiveSnapshot(dir)
-					newArchives := diffHMangaArchives(prevArchiveState, currentArchiveState)
-					notifyNewArchives(newArchives, section, gn, dn)
-				} else {
-					currentFolders := db.GetMangaFolders(section)
-					newChapters := diffMangaChapters(prevMangaState, currentFolders, section)
-					if len(newChapters) > 0 {
-						grouped := make(map[string][]string)
-						for _, nc := range newChapters {
-							grouped[nc.Series] = append(grouped[nc.Series], nc.Chapter)
-						}
-						for series, chapters := range grouped {
-							if gn != nil {
-								gn.NotifyBatch(series, section, chapters)
-							}
-							if dn != nil {
-								dn.NotifyBatch(series, section, chapters)
-							}
-						}
-					}
-				}
-			}
-
+			// Send notifications for new manga chapters in the BACKGROUND.
+			// Use the snapshot taken before the scan; if a toggle disabled a
+			// notifier mid-scan, its NotifyBatch no-ops via isReady()/Enabled.
+			// Same rationale as rescanSection: a dead notifier's per-series
+			// timeouts must not pin this handler (limiter slot + client) —
+			// or the periodic verify that waits on the scanning flag — for
+			// the whole push backlog.
+			//
 			// Only save the index if the scan succeeded
 			if scanErr == nil {
 				if err := saveSectionIndex(cfg, db, section); err != nil {
 					log.Printf("[SCAN] Failed to save index for %s: %v", section, err)
 				}
+			}
+
+			if notifiersActive && isMangaSection && scanErr == nil {
+				go func() {
+					if section == SectionHManga && prevArchiveState != nil {
+						currentArchiveState := getHMangaArchiveSnapshot(dir)
+						newArchives := diffHMangaArchives(prevArchiveState, currentArchiveState)
+						notifyNewArchives(newArchives, section, gn, dn)
+					} else {
+						currentFolders := db.GetMangaFolders(section)
+						newChapters := diffMangaChapters(prevMangaState, currentFolders, section)
+						if len(newChapters) > 0 {
+							grouped := make(map[string][]string)
+							for _, nc := range newChapters {
+								grouped[nc.Series] = append(grouped[nc.Series], nc.Chapter)
+							}
+							for series, chapters := range grouped {
+								if gn != nil {
+									gn.NotifyBatch(series, section, chapters)
+								}
+								if dn != nil {
+									dn.NotifyBatch(series, section, chapters)
+								}
+							}
+						}
+					}
+				}()
 			}
 
 			if scanErr != nil {
@@ -8595,22 +9020,50 @@ func main() {
 			})
 		})
 
-		// Thumbnail status
+		// Thumbnail status. The underlying audit (3 stats per indexed file +
+		// a full cache-tree walk + the all-sections keep set) used to run
+		// synchronously inside every request while holding a limiter slot —
+		// a polling admin page could burn tens of seconds of server time
+		// repeatedly, on the same disk users are streaming from. Now: the
+		// FIRST poll per section still audits inline (the UI needs a full
+		// result immediately, response shape unchanged), every later poll
+		// serves the cached audit and refreshes in the background, at most
+		// once per section per TTL, never concurrently for the same section.
 		api.GET("/thumbnails/status", authCtx.userGate(), func(c *gin.Context) {
 			section := c.DefaultQuery("section", SectionImages)
-			result, _ := thumbnailPool.AuditSection(section, db)
-			// Orphan detection uses the ALL-sections keep set (single shared
-			// cache namespace). A per-section keep set wrongly reports every
-			// other section's thumbs as orphans - the bogus "116k orphans"
-			// count. Report a capped sample; the count stays exact.
-			orphans := thumbnailPool.FindOrphans(section, db, buildAllSectionsKeepSet(db))
-			result.Orphaned = len(orphans)
-			if len(orphans) > 100 {
-				result.Orphans = orphans[:100]
-			} else {
-				result.Orphans = orphans
+			c.Header("Cache-Control", "no-store")
+
+			thumbStatusMu.Lock()
+			entry, have := thumbStatusCache[section]
+			refreshing := thumbStatusBusy[section]
+			stale := !have || time.Since(entry.at) > thumbStatusTTL
+			shouldRefresh := stale && !refreshing
+			if shouldRefresh {
+				thumbStatusBusy[section] = true
 			}
-			c.JSON(200, result)
+			thumbStatusMu.Unlock()
+
+			if !have {
+				result := computeThumbStatus(section, db)
+				thumbStatusMu.Lock()
+				thumbStatusCache[section] = thumbStatusEntry{result: result, at: time.Now()}
+				thumbStatusBusy[section] = false
+				thumbStatusMu.Unlock()
+				c.JSON(200, result)
+				return
+			}
+
+			if shouldRefresh {
+				go func() {
+					result := computeThumbStatus(section, db)
+					thumbStatusMu.Lock()
+					thumbStatusCache[section] = thumbStatusEntry{result: result, at: time.Now()}
+					thumbStatusBusy[section] = false
+					thumbStatusMu.Unlock()
+				}()
+			}
+
+			c.JSON(200, entry.result)
 		})
 
 		// Generate missing thumbnails
@@ -8630,11 +9083,7 @@ func main() {
 			}
 
 			go func() {
-				for _, file := range missingFiles {
-					if err := GenerateThumbnail(file.Path, section); err != nil {
-						log.Printf("[THUMB GEN ERROR] %s: %v", file.Path, err)
-					}
-				}
+				prewarmThumbnails(thumbnailPool, section, missingFiles)
 			}()
 
 			c.JSON(202, gin.H{
@@ -8985,7 +9434,10 @@ func main() {
 			})
 		})
 
-		// Gotify push pending â€” send notifications for all unnotified chapters
+		// Gotify push pending — send notifications for all unnotified chapters
+		// ASYNCHRONOUSLY. A dead Gotify sidecar costs ~10-20s per series; a
+		// synchronous loop pinned the admin slot (and the 500 KB/s/slow-client
+		// killer) for minutes. Progress is logged as each batch completes.
 		api.POST("/gotify/push-pending", authCtx.adminGate(), func(c *gin.Context) {
 			gn := getGotifyNotifier()
 			if gn == nil {
@@ -8993,12 +9445,15 @@ func main() {
 				return
 			}
 
-			sent := gn.PushPendingNotifications(db, getCurrentConfig())
-			log.Printf("[GOTIFY] Push pending: %d batch notifications sent", sent)
+			go func() {
+				sent := gn.PushPendingNotifications(db, getCurrentConfig())
+				log.Printf("[GOTIFY] Push pending: %d batch notifications sent", sent)
+			}()
 
-			c.JSON(200, gin.H{
-				"sent":    sent,
-				"message": fmt.Sprintf("Pushed %d batch notification(s)", sent),
+			c.JSON(202, gin.H{
+				"sent":    0,
+				"queued":  true,
+				"message": "Push queued — watch the server log for progress",
 			})
 		})
 
@@ -9035,40 +9490,94 @@ func main() {
 				return
 			}
 
+			// M10 (Discord half): configMu only guards the pointer/config swap.
+			// dn.Start() can spend up to 2x15s in HTTP timeouts validating the
+			// token and resolving the DM channel; doing that under configMu
+			// stalled every getCurrentConfig()/notifier reader — including
+			// thumbnail workers — for the whole window. Start() outside the
+			// lock (the notifier's own startMu serializes concurrent Starts;
+			// Stop() only flips the ready flag, so no startDone tracking is
+			// needed like gotify's child process).
 			configMu.Lock()
-			needSave := false
-			if req.Enabled {
-				if discordNotifier == nil {
-					dataDir := currentConfig.Gotify.DataDir
-					if dataDir == "" {
-						dataDir = "./gotify-data"
-					}
-					trackerPath := filepath.Join(dataDir, "notified-chapters.json")
-					tracker := NewNotificationTracker(trackerPath)
-					if gotifyNotifier != nil {
-						gotifyNotifier.tracker = tracker
-					}
-					dn := NewDiscordNotifier(currentConfig.Discord, tracker)
-					if err := dn.Start(); err != nil {
-						log.Printf("[DISCORD] Failed to start: %v", err)
-						configMu.Unlock()
-						c.JSON(500, gin.H{"error": "Failed to start Discord: " + err.Error()})
-						return
-					}
-					currentConfig.Discord.Enabled = true
-					discordNotifier = dn
-					needSave = true
-					log.Printf("[DISCORD] Started via API")
-				}
-			} else if discordNotifier != nil {
-				discordNotifier.Stop()
+			var staleDN *DiscordNotifier
+			startNeeded := false
+			stoppedExisting := false
+			gotifyDataDir := currentConfig.Gotify.DataDir
+			switch {
+			case req.Enabled && discordNotifier != nil && !discordNotifier.isReady():
+				// Present but not ready (e.g. a failed lazy Start() from
+				// NotifyBatch): drop the stale notifier, start a fresh one.
+				staleDN = discordNotifier
+				discordNotifier = nil
+				startNeeded = true
+			case req.Enabled && discordNotifier == nil:
+				startNeeded = true
+			case !req.Enabled && discordNotifier != nil:
+				staleDN = discordNotifier
 				discordNotifier = nil
 				currentConfig.Discord.Enabled = false
-				needSave = true
-				log.Printf("[DISCORD] Stopped via API")
+				stoppedExisting = true
+			}
+			if startNeeded {
+				currentConfig.Discord.Enabled = true
+			}
+			dCfg := currentConfig.Discord
+			enabledSnapshot := currentConfig.Discord.Enabled
+			configMu.Unlock()
+
+			if staleDN != nil {
+				staleDN.Stop()
+				if stoppedExisting {
+					log.Printf("[DISCORD] Stopped via API")
+				}
 			}
 
-			enabled := currentConfig.Discord.Enabled
+			needSave := stoppedExisting
+			if startNeeded {
+				dataDir := gotifyDataDir
+				if dataDir == "" {
+					dataDir = "./gotify-data"
+				}
+				trackerPath := filepath.Join(dataDir, "notified-chapters.json")
+				tracker := NewNotificationTracker(trackerPath)
+				configMu.Lock()
+				if gotifyNotifier != nil {
+					gotifyNotifier.tracker = tracker
+				}
+				configMu.Unlock()
+				dn := NewDiscordNotifier(dCfg, tracker)
+				startErr := dn.Start() // outside configMu — network I/O
+				if startErr != nil {
+					log.Printf("[DISCORD] Failed to start: %v", startErr)
+					configMu.Lock()
+					// Roll the optimistic enable back so the next toggle
+					// retries from a clean state.
+					if discordNotifier == nil {
+						currentConfig.Discord.Enabled = false
+					}
+					enabledSnapshot = currentConfig.Discord.Enabled
+					configMu.Unlock()
+					c.JSON(500, gin.H{"error": "Failed to start Discord: " + startErr.Error()})
+					return
+				}
+				configMu.Lock()
+				if discordNotifier == nil {
+					discordNotifier = dn
+				} else {
+					// Another toggle won the race; keep the winner and
+					// discard this notifier (Stop just clears ready).
+					configMu.Unlock()
+					dn.Stop()
+					configMu.Lock()
+				}
+				enabledSnapshot = currentConfig.Discord.Enabled
+				configMu.Unlock()
+				needSave = true
+				log.Printf("[DISCORD] Started via API")
+			}
+
+			configMu.Lock()
+			enabled := enabledSnapshot
 			ready := discordNotifier != nil && discordNotifier.isReady()
 			configMu.Unlock()
 
@@ -9180,7 +9689,9 @@ func main() {
 			})
 		})
 
-		// Discord push pending
+		// Discord push pending — async for the same reason as Gotify
+		// (lazy Start can burn 2x15s of HTTP timeouts; 429 backoff can add
+		// minutes), and Discord's sendMu now only guards the HTTP attempt.
 		api.POST("/discord/push-pending", authCtx.adminGate(), func(c *gin.Context) {
 			dn := getDiscordNotifier()
 			if dn == nil {
@@ -9188,18 +9699,21 @@ func main() {
 				return
 			}
 
-			sent := dn.PushPendingNotifications(db, getCurrentConfig())
-			log.Printf("[DISCORD] Push pending: %d batch notifications sent", sent)
+			go func() {
+				sent := dn.PushPendingNotifications(db, getCurrentConfig())
+				log.Printf("[DISCORD] Push pending: %d batch notifications sent", sent)
+			}()
 
-			c.JSON(200, gin.H{
-				"sent":    sent,
-				"message": fmt.Sprintf("Pushed %d batch notification(s)", sent),
+			c.JSON(202, gin.H{
+				"sent":    0,
+				"queued":  true,
+				"message": "Push queued — watch the server log for progress",
 			})
 		})
 
 		// Thumbnail - async generation with disk caching (config-based sizing only)
 		// No responsive parameters - those are handled by /api/media with nocache=1
-		api.GET("/thumbnail/*path", authCtx.mediaGate(), func(c *gin.Context) {
+		mediaAPI.GET("/thumbnail/*path", authCtx.mediaGate(), func(c *gin.Context) {
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
 			section := c.DefaultQuery("section", SectionImages)
 			// M4: fail closed if the resolved section has no library root (see
@@ -9266,38 +9780,41 @@ func main() {
 
 			// PLACEHOLDER: a cached broken-image thumb for an undecodable
 			// source. Serve it immediately (no 2s poll, no 202 churn, no
-			// full-size stream of a corrupt file) while kicking a
-			// regeneration attempt in the background — the ".ph" placeholder
-			// path is ignored by the generation early-exit, so transient
-			// failures (e.g. the file was locked by an in-progress download
-			// when the first attempt ran) heal on the next view: a
-			// successful retry writes the real thumb and removes the
-			// placeholder.
+			// full-size stream of a corrupt file). Regeneration IS retried
+			// (self-healing for transient failures like a file locked by an
+			// in-progress download) but throttled two ways: at most one job
+			// per source can be in flight (TrySubmit dedups — the old raw
+			// Submit re-queued a fresh decode for EVERY page view), and while
+			// the placeholder is fresher than the backoff window a retry is
+			// almost certainly going to fail again, so we skip queueing it.
+			// Without this, a permanently-undecodable book (or dead mount)
+			// burned the entire thumbnail tier on 60-s failing jobs every
+			// page turn. A successful retry writes the real thumb and removes
+			// the placeholder.
 			if thumbnailPool.isPlaceholderCached(section, sanitizedPath) {
 				placeholderPath := thumbnailPool.placeholderCachePath(section, sanitizedPath)
-				if _, err := os.Stat(filepath.Join(sectionRoot, sanitizedPath)); err == nil {
-					// For h-manga, always submit a thumbnail generation job 
-					// to ensure proper thumbnails even when placeholders exist
-					if section != SectionHManga {
-						thumbnailPool.Submit(ThumbnailJob{
+				const phRegenBackoff = 5 * time.Minute
+				needRegen := true
+				if info, err := os.Stat(placeholderPath); err == nil && time.Since(info.ModTime()) < phRegenBackoff {
+					needRegen = false
+				}
+				if needRegen {
+					if _, err := os.Stat(filepath.Join(sectionRoot, sanitizedPath)); err == nil {
+						if err := thumbnailPool.TrySubmit(ThumbnailJob{
 							OriginalPath: sanitizedPath,
 							Section:      section,
 							Bucket:       bucket,
 							Result:       make(chan ThumbnailResult, 1),
-						})
+						}); err != nil {
+							debugLog("Placeholder regen skipped for %s: %v", sanitizedPath, err)
+						}
 					}
 				}
 				c.Header("X-Cache", "PLACEHOLDER")
 				c.Header("Cache-Control", "no-store")
 				setFileVersionHeaders(c, filepath.Join(cfg.Directories[section], sanitizedPath))
-				if section == SectionHManga {
-					// For h-manga, don't serve placeholder - proceed to generation
-					goto skipPlaceholderServe
-				}
 				c.File(placeholderPath)
 				return
-				
-			skipPlaceholderServe:
 			}
 
 			// Deferred generation: submit the job (or join an in-flight one —
@@ -9388,7 +9905,7 @@ func main() {
 		})
 
 		// HEAD handler for thumbnail preload headers
-		api.HEAD("/thumbnail/*path", authCtx.mediaGate(), func(c *gin.Context) {
+		mediaAPI.HEAD("/thumbnail/*path", authCtx.mediaGate(), func(c *gin.Context) {
 			// For HEAD requests, just return headers without body
 			// Parse same parameters as GET
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
@@ -9437,7 +9954,7 @@ func main() {
 
 		// Media streaming with security validation and mobile preloading
 		// Supports nocache=1 for memory-only responsive images (used by modal)
-		api.GET("/media/*path", authCtx.mediaGate(), MediaSafetyHeaders(), func(c *gin.Context) {
+		mediaAPI.GET("/media/*path", authCtx.mediaGate(), MediaSafetyHeaders(), func(c *gin.Context) {
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
 			section := c.DefaultQuery("section", SectionImages)
 
@@ -9502,7 +10019,7 @@ func main() {
 				// Serve original file without any resizing or re-encoding
 				c.Header("Content-Length", strconv.FormatInt(info.Size(), 10))
 				c.Header("Cache-Control", cacheControl)
-				setFileVersionHeaders(c, candidate)
+				setFileVersionHeadersFromInfo(c, info)
 				if isVideoMedia {
 					c.Header("X-Cache", "VIDEO-ORIGINAL")
 				} else {
@@ -9517,7 +10034,7 @@ func main() {
 			// knows the mtime) â€” paths are mutable, so never mark immutable.
 			c.Header("Cache-Control", cacheControl)
 			c.Header("Vary", "Accept-Encoding")
-			setFileVersionHeaders(c, candidate)
+			setFileVersionHeadersFromInfo(c, info)
 
 			// Calculate bucket for responsive images (optional for media)
 			// Both manga and h-manga benefit from viewport-based responsive sizing
@@ -9645,7 +10162,7 @@ func main() {
 		})
 
 		// HEAD handler for /api/media - returns headers without body for preloading
-		api.HEAD("/media/*path", authCtx.mediaGate(), MediaSafetyHeaders(), func(c *gin.Context) {
+		mediaAPI.HEAD("/media/*path", authCtx.mediaGate(), MediaSafetyHeaders(), func(c *gin.Context) {
 			relPath := strings.TrimPrefix(c.Param("path"), "/")
 			section := c.DefaultQuery("section", SectionImages)
 			// M4: mirror the GET /media guard — an unconfigured default section
@@ -9748,7 +10265,7 @@ func main() {
 				c.Header("X-Cache", "MEMORY-ONLY")
 				// Stamp X-File-Mtime so the client's HEAD-based mtime
 				// discovery (reader/modal preload flows) can version URLs.
-				setFileVersionHeaders(c, candidate)
+				setFileVersionHeadersFromInfo(c, info)
 				if bucket > 0 {
 					c.Header("X-Image-Bucket", strconv.Itoa(bucket))
 				}
@@ -9760,7 +10277,7 @@ func main() {
 			if bucket == 0 {
 				c.Header("Content-Type", contentType)
 				c.Header("Content-Length", strconv.FormatInt(info.Size(), 10))
-				setFileVersionHeaders(c, candidate)
+				setFileVersionHeadersFromInfo(c, info)
 				c.Status(200)
 				return
 			}
@@ -9773,7 +10290,7 @@ func main() {
 					c.Header("Content-Length", strconv.FormatInt(cacheInfo.Size(), 10))
 					c.Header("X-Cache", "HIT")
 					c.Header("X-Image-Bucket", strconv.Itoa(actualBucket))
-					setFileVersionHeaders(c, candidate)
+					setFileVersionHeadersFromInfo(c, info)
 					c.Status(200)
 					return
 				}
@@ -9781,7 +10298,7 @@ func main() {
 
 			// No cache available
 			c.Header("Content-Type", contentType)
-			setFileVersionHeaders(c, candidate)
+			setFileVersionHeadersFromInfo(c, info)
 			c.Header("Content-Length", strconv.FormatInt(info.Size(), 10))
 			c.Status(200)
 		})
@@ -9883,9 +10400,9 @@ func main() {
 	// Start server with graceful shutdown
 	// Server timeouts prevent slow clients from holding connections indefinitely.
 	// WriteTimeout is 0 (disabled) because media streams can take arbitrarily long.
-	// Instead, MinWriteRateMiddleware enforces a minimum download speed â€”
-	// connections receiving data at â‰¥ MinWriteRateBytes/sec stay alive, while
-	// stalled or slow connections are terminated.
+	// Instead, MinWriteRateMiddleware only evicts stalled (zero-progress) or
+	// sub-floor trickle connections; progressing streams stay alive regardless
+	// of duration.
 	srv := &http.Server{
 		Addr:              fmt.Sprintf(":%d", cfg.Port),
 		Handler:           r,
@@ -9937,16 +10454,19 @@ func main() {
 			if section == "" {
 				continue
 			}
+			// Stagger against startup scans: a bulk warm-up racing a full
+			// section scan doubles the disk load exactly when the server is
+			// first reachable. Wait (bounded) for any scan/verify in flight
+			// for this section before auditing and feeding the pool.
+			for waited := 0; db.IsScanning(section) && waited < 300; waited++ {
+				time.Sleep(time.Second)
+			}
 			audit, _ := thumbnailPool.AuditSection(section, db)
 			if audit.Missing == 0 {
 				continue
 			}
 			log.Printf("[THUMB] Pre-warming %d thumbnails for %s (startup)", audit.Missing, section)
-			for _, file := range audit.MissingFiles {
-				if err := GenerateThumbnail(file.Path, section); err != nil {
-					log.Printf("[THUMB GEN ERROR] %s: %v", file.Path, err)
-				}
-			}
+			prewarmThumbnails(thumbnailPool, section, audit.MissingFiles)
 			log.Printf("[THUMB] Pre-warm complete for %s", section)
 		}
 	}()
