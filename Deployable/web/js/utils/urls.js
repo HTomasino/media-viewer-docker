@@ -80,14 +80,28 @@ export const resourceManager = new ResourceManager();
  * retries so a gallery full of failed thumbnails during a backend scan
  * doesn't multiply request volume against an already-saturated
  * ConnectionLimiter (which 503s when full — and 503s are themselves load
- * failures the helper would otherwise retry). Retries that would exceed the
- * cap are skipped (counted as exhausted) rather than queued.
+ * failures the helper would otherwise retry). For the default (impatient)
+ * callers a retry that would exceed the cap is skipped (counted as exhausted);
+ * patient callers (maxElapsedMs set) instead WAIT for a slot, because for them
+ * "give up" means a tile that never shows its image.
+ *
+ * PATIENT CALLERS (maxElapsedMs): a thumbnail 202 means "still generating",
+ * which the browser surfaces as a plain load error, so a first-paint failure
+ * says nothing about the file. Patient callers therefore keep trying until the
+ * wall-clock budget runs out: the delay ladder settles at maxDelayMs, saturated
+ * and off-screen cases are deferred (no request issued, no attempt consumed) so
+ * a tile scrolled out of the virtualized chunker resumes when it scrolls back
+ * instead of staying blank forever.
  *
  * @param {HTMLImageElement|HTMLVideoElement} el - element with a .src to retry
  * @param {string} url - the original src
  * @param {object} [opts]
- * @param {number} [opts.maxRetries=2] - retry attempts after the initial failure
+ * @param {number} [opts.maxRetries=2] - ladder attempts before the long-cadence phase
  * @param {number} [opts.baseDelayMs=400] - initial backoff; doubled each retry (capped)
+ * @param {number} [opts.maxDelayMs=3000] - ceiling on the backoff step
+ * @param {number|null} [opts.maxElapsedMs=null] - keep retrying until this much
+ *   wall-clock time has passed since the first failure (null = stop after
+ *   maxRetries, i.e. the historical behavior)
  * @param {function(): void} [opts.onGiveUp] - called when retries are exhausted
  * @returns {function} disposer that cancels pending retries and removes the listener
  */
@@ -99,7 +113,7 @@ export const resourceManager = new ResourceManager();
 const MAX_INFLIGHT_RETRIES = 8;
 let _inflightRetries = 0;
 
-export function attachImageRetry(el, url, { maxRetries = 2, baseDelayMs = 400, onGiveUp } = {}) {
+export function attachImageRetry(el, url, { maxRetries = 2, baseDelayMs = 400, maxDelayMs = 3000, maxElapsedMs = null, onGiveUp } = {}) {
     // Idempotency: tear down any prior attachment on this element before
     // installing a new one. This prevents listener/closure accumulation on
     // reused elements (the modal's single imgEl, reader imgs) and cancels
@@ -108,54 +122,112 @@ export function attachImageRetry(el, url, { maxRetries = 2, baseDelayMs = 400, o
     const prev = el.__imageRetryDispose;
     if (typeof prev === 'function') prev();
 
+    // "Patient" = has a wall-clock budget, so exhaustion is time-based rather
+    // than count-based and saturation/off-screen are deferrals, not give-ups.
+    const patient = maxElapsedMs !== null;
+    const startedAt = Date.now();
     let attempt = 0;
+    let defers = 0;
     let timer = null;
     let cancelled = false;
     let countedInflight = false;
 
-    const doRetry = () => {
-        if (cancelled || !el.isConnected) return;
-        // Force a reload: clearing src first ensures the subsequent
-        // re-assignment actually changes the value (re-assigning an
-        // identical src is a browser no-op and would neither refetch nor
-        // retrigger error). This works for every scheme — http(s) (fresh
-        // network fetch), blob: (re-decode), data: (re-decode).
+    const budgetOver = () => patient && (Date.now() - startedAt) >= maxElapsedMs;
+
+    const releaseSlot = () => {
+        if (countedInflight) { _inflightRetries--; countedInflight = false; }
+    };
+
+    // Only ever ONE pending timer per attachment. A fresh load failure while
+    // a wait is already armed means we re-decide from scratch, so the armed
+    // timer is cancelled (and its reserved slot returned) instead of being
+    // orphaned — an orphan would fire a second reload and, with a single
+    // `countedInflight` flag, permanently leak an in-flight slot and stall
+    // every patient retry in the app.
+    const cancelPending = () => {
+        if (timer) { clearTimeout(timer); timer = null; releaseSlot(); }
+    };
+
+    const giveUp = () => {
+        if (typeof onGiveUp === 'function') onGiveUp();
+    };
+
+    // Force a reload: clearing src first ensures the subsequent re-assignment
+    // actually changes the value (re-assigning an identical src is a browser
+    // no-op and would neither refetch nor retrigger error). Works for every
+    // scheme — http(s) (fresh network fetch), blob:/data: (re-decode).
+    const doReload = () => {
         el.src = '';
         el.src = url;
     };
 
-    const fail = () => {
-        if (cancelled || !el.isConnected) return;
-        if (attempt >= maxRetries) {
-            if (typeof onGiveUp === 'function') onGiveUp();
-            return;
-        }
-        // Concurrency gate: if too many retries are already in flight across
-        // the app, skip this one (treat as exhausted) instead of piling onto
-        // a saturated backend. This prevents the retry layer from amplifying
-        // the very backpressure (503 from ConnectionLimiter) that image load
-        // failures signal during a scan.
-        if (_inflightRetries >= MAX_INFLIGHT_RETRIES) {
-            if (typeof onGiveUp === 'function') onGiveUp();
-            return;
-        }
-        attempt++;
+    // Pure wait: re-evaluate everything (budget, ladder, gate, visibility)
+    // without issuing a request or consuming an attempt. Deferrals back off on
+    // their own ladder (reset whenever a real retry is scheduled) — with a
+    // fixed baseDelayMs every saturated or off-screen patient tile woke twice a
+    // second for the whole budget, which on a cold cache means hundreds of
+    // timer wakeups per second that only ever run an isConnected check.
+    const defer = () => {
+        if (cancelled) return;
+        cancelPending();
+        if (budgetOver()) return giveUp();
+        const delay = Math.min(baseDelayMs * (1 << Math.min(defers, 6)), maxDelayMs);
+        defers++;
+        timer = setTimeout(fail, delay);
+    };
+
+    const retry = (delayMs) => {
+        if (cancelled) return;
+        cancelPending();
+        if (budgetOver()) return giveUp();
+        // Reaching this point means the gate was free and the element is in
+        // the DOM, so we are making progress — restart the deferral ladder.
+        defers = 0;
+        // Reserve the in-flight slot for the whole wait, mirroring the
+        // historical behavior: the point is to bound concurrent retry
+        // requests, and the slot is released the moment we act.
         _inflightRetries++;
         countedInflight = true;
-        const delay = Math.min(baseDelayMs * (1 << (attempt - 1)), 3000);
         timer = setTimeout(() => {
-            // Release the inflight slot when the timer fires.
-            if (countedInflight) { _inflightRetries--; countedInflight = false; }
-            if (cancelled || !el.isConnected) return;
-            doRetry();
-        }, delay);
+            timer = null;
+            releaseSlot();
+            if (cancelled) return;
+            if (!el.isConnected) {
+                // Node detached by the virtualized chunker (or the tab is
+                // gone): requesting now would be wasted, giving up would be
+                // permanent — wait for it to come back into the DOM.
+                if (patient) return defer();
+                return;
+            }
+            doReload();
+        }, delayMs);
+    };
+
+    const fail = () => {
+        if (cancelled) return;
+        if (!el.isConnected) {
+            if (patient) return defer();
+            return;
+        }
+        if (attempt >= maxRetries && (!patient || budgetOver())) return giveUp();
+        if (_inflightRetries >= MAX_INFLIGHT_RETRIES) {
+            // Saturated: impatient callers surrender (unchanged), patient
+            // callers queue behind the gate instead of losing the tile.
+            if (patient) return defer();
+            return giveUp();
+        }
+        attempt++;
+        // step capped at 6 so the shift can't run away before maxDelayMs clamps it
+        const step = Math.min(patient && attempt > maxRetries ? 6 : attempt, 6);
+        const delay = Math.min(baseDelayMs * (1 << (step - 1)), maxDelayMs);
+        retry(delay);
     };
 
     const dispose = () => {
         if (cancelled) return;
         cancelled = true;
         if (timer) { clearTimeout(timer); timer = null; }
-        if (countedInflight) { _inflightRetries--; countedInflight = false; }
+        releaseSlot();
         el.removeEventListener('error', fail);
         if (el.__imageRetryDispose === dispose) delete el.__imageRetryDispose;
     };
@@ -164,4 +236,25 @@ export function attachImageRetry(el, url, { maxRetries = 2, baseDelayMs = 400, o
     el.addEventListener('error', fail, { once: false });
 
     return dispose;
+}
+
+/**
+ * Returns a safely re-serializable http(s) URL for use in an href, or null
+ * when the value is not a web URL.
+ *
+ * HTML-escaping a value is NOT enough to put it in href: "javascript:alert(1)"
+ * survives escaping untouched and becomes an executable link. Anything
+ * server/metadata-sourced (a series sidecar's Source field, for instance) must
+ * be scheme-checked first. Round-tripping through URL() additionally normalizes
+ * away control characters and whitespace tricks.
+ */
+export function safeExternalUrl(value) {
+    if (!value) return null;
+    try {
+        const u = new URL(String(value), window.location.origin);
+        if (u.protocol === 'http:' || u.protocol === 'https:') return u.href;
+    } catch {
+        // not a URL at all
+    }
+    return null;
 }

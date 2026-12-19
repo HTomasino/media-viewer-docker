@@ -186,6 +186,14 @@ export class MangaReader {
             // A tap requires: small movement, short duration
             // This prevents accidental toggles when swiping to scroll
             if (totalMovement < maxTapDistance && elapsed < maxTapDuration) {
+                // The browser also synthesizes a click on the same element
+                // shortly after touchend, and both touch handlers are
+                // passive (so neither can preventDefault). Mark the tap so the
+                // wrapper click handler ignores it — otherwise every tap ran
+                // handleTap() AND the click path: on mobile the center tap
+                // toggled the immersive UI twice (visually, never), and a
+                // left/right tap in page modes moved TWO pages per tap.
+                this._lastTapAt = Date.now();
                 this.handleTap(e.changedTouches[0]);
             } else if (Math.abs(deltaX) > Math.abs(deltaY) && Math.abs(deltaX) > minSwipeDistance) {
                 // Horizontal swipe — only if clearly horizontal and long enough
@@ -223,6 +231,11 @@ export class MangaReader {
 
             // Don't toggle if clicking on controls (top/bottom bars)
             if (e.target.closest('.reader-controls')) return;
+
+            // Ignore the synthetic click that trails a tap already handled by
+            // setupTouchHandling (500 ms comfortably covers the delay browsers
+            // apply; a genuine second tap after that is a real user gesture).
+            if (Date.now() - (this._lastTapAt || 0) < 500) return;
 
             const screenWidth = window.innerWidth;
             const leftBound = screenWidth / 3;
@@ -882,6 +895,14 @@ export class MangaReader {
 
     setupScrollTracking() {
         let lastSave = 0;
+        // Per-chapter (this method is re-run on every loadChapter, and the
+        // AbortController below tears the listener down with it): past the
+        // completion threshold EVERY scroll event used to call
+        // readerState.markComplete(), which has no idempotence guard either,
+        // so scrolling near the bottom of a long chapter hammered IndexedDB
+        // with a save + idb:changed dispatch per event and kept bumping
+        // lastViewedAt on scroll jitter.
+        let markedComplete = false;
 
         // AbortController-scoped: loadChapter → cleanup() aborts the previous
         // chapter's listener before the new one is installed. Without this,
@@ -911,7 +932,8 @@ export class MangaReader {
 
             const scrollPercent = (this.wrapper.scrollTop + this.wrapper.clientHeight) /
                 this.wrapper.scrollHeight;
-            if (scrollPercent > READER_CONFIG.COMPLETION_THRESHOLD) {
+            if (scrollPercent > READER_CONFIG.COMPLETION_THRESHOLD && !markedComplete) {
+                markedComplete = true;
                 readerState.markComplete();
             }
         }, { signal });

@@ -11,7 +11,6 @@ export class VirtualizedChunker {
             viewportMargin: options.viewportMargin || '300px',
         };
 
-        this.currentPage = 0;
         this.items = [];
         this.renderedCount = 0;
         this.paginationObserver = null;
@@ -54,11 +53,10 @@ export class VirtualizedChunker {
                 // rAF. Previously this was set inside the rAF callback, so a
                 // second observer fire (e.g. a rapid scroll past the sentinel)
                 // could pass the !isLoadingChunk check and schedule a second
-                // rAF that double-incremented currentPage. Setting it here
+                // rAF that rendered the same chunk twice. Setting it here
                 // blocks any concurrent callback until the rAF resets it.
                 this.isLoadingChunk = true;
                 requestAnimationFrame(() => {
-                    this.currentPage++;
                     this.renderChunk();
                     this.onSentinelVisible();
                     this.isLoadingChunk = false;
@@ -88,7 +86,6 @@ export class VirtualizedChunker {
 
     setItems(items) {
         this.items = items;
-        this.currentPage = 0;
         this.renderedCount = 0;
     }
 
@@ -118,7 +115,17 @@ export class VirtualizedChunker {
     }
 
     renderChunk() {
-        const startIndex = this.currentPage * this.options.chunkSize;
+        // The render cursor is "how many items have been handed to
+        // onItemRender", NOT a page counter. The server-paginated append path
+        // (app.js _loadNextServerPage) calls appendItems() then renderChunk()
+        // directly, and the pagination observer does NOT advance a page
+        // counter when the locally-loaded list is exhausted — it asks the app
+        // for another page and returns. A page counter therefore stayed put
+        // and re-rendered the first page on every append (items 0..49 again,
+        // page 2 never appearing). renderedCount is advanced to endIndex
+        // rather than += rendered elements, so a chunk whose items all produce
+        // no element still makes progress and rechunkAtOffset() cannot spin.
+        const startIndex = this.renderedCount;
         const endIndex = Math.min(startIndex + this.options.chunkSize, this.items.length);
 
         if (startIndex >= this.items.length) return;
@@ -131,7 +138,6 @@ export class VirtualizedChunker {
         }
 
         const fragment = document.createDocumentFragment();
-        let count = 0;
         for (let i = startIndex; i < endIndex; i++) {
             const item = this.items[i];
             const el = this.onItemRender(item, i);
@@ -139,12 +145,11 @@ export class VirtualizedChunker {
                 el.dataset.index = i;
                 this.visibilityObserver.observe(el);
                 fragment.appendChild(el);
-                count++;
             }
         }
 
         this.container.appendChild(fragment);
-        this.renderedCount += count;
+        this.renderedCount = endIndex;
 
         // Add new sentinel. In server-paginated mode items.length always
         // equals exactly what the server has already sent (one page == one
@@ -179,13 +184,11 @@ export class VirtualizedChunker {
         const margin = 800;
         const target = y + (window.innerHeight || 0) + margin;
         while (this.renderedCount < this.items.length && this.container.scrollHeight < target) {
-            this.currentPage++;
             this.renderChunk();
         }
     }
 
     reset() {
-        this.currentPage = 0;
         this.renderedCount = 0;
         this.isLoadingChunk = false;
         this.container.innerHTML = '';

@@ -15,6 +15,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/fnv"
@@ -5234,6 +5235,12 @@ func markSectionUnresponsive(section, reason string) {
 	log.Printf("[THUMB] %s: %s — treating section sources as unresponsive for %v (dead mount?)", section, reason, sourceCooldown)
 }
 
+// errSourceTimeout distinguishes "the source syscall itself hung" (dead mount)
+// from "the file answered and told us something is wrong with it" (oversized /
+// bogus header). Callers must not cache a placeholder for a hang — the file may
+// be perfectly fine once the share comes back.
+var errSourceTimeout = errors.New("source probe timed out")
+
 // probeSectionSource runs a potentially-hanging source syscall on its own
 // goroutine with a watchdog. On timeout the section enters backoff and the
 // caller gets an error immediately instead of blocking the worker.
@@ -5253,7 +5260,7 @@ func probeSectionSource[T any](section, label string, timeout time.Duration, fn 
 	case <-time.After(timeout):
 		markSectionUnresponsive(section, fmt.Sprintf("%s blocked >%v", label, timeout))
 		var zero T
-		return zero, fmt.Errorf("source %s timed out after %v", label, timeout)
+		return zero, fmt.Errorf("%w: source %s blocked >%v", errSourceTimeout, label, timeout)
 	}
 }
 
@@ -5532,7 +5539,22 @@ func (tp *ThumbnailPool) generateThumbnail(job ThumbnailJob) (string, int64, err
 		if _, sizeErr := probeSectionSource(job.Section, "decode-header", sourceProbeTimeout, func() (struct{}, error) {
 			return struct{}{}, checkDecodeSize(originalPath)
 		}); sizeErr != nil {
-			log.Printf("[THUMB] Source header check failed (oversized or mount hang) for %s: %v", job.OriginalPath, sizeErr)
+			if !errors.Is(sizeErr, errSourceTimeout) {
+				// The file answered and its own header is the problem
+				// (decompression bomb / bogus dimensions). Streaming the
+				// full-size original is never an acceptable thumbnail answer, so
+				// cache the broken-image placeholder exactly like any other
+				// undecodable source: the endpoint then serves PLACEHOLDER (with
+				// the normal 5-min self-healing retry) instead of re-queueing a
+				// doomed job on every single page view.
+				log.Printf("[THUMB] Source header rejected (oversized/invalid) for %s: %v — caching placeholder", job.OriginalPath, sizeErr)
+				actualPath, phErr := tp.writePlaceholderThumb(tp.placeholderCachePath(job.Section, job.OriginalPath))
+				if phErr != nil {
+					return "", 0, sizeErr
+				}
+				return actualPath, sizeOrZero(actualPath), nil
+			}
+			log.Printf("[THUMB] Source header check timed out (dead mount?) for %s: %v", job.OriginalPath, sizeErr)
 			return "", 0, sizeErr
 		}
 
@@ -9876,24 +9898,13 @@ func main() {
 				return
 			}
 
-			// LAST-RESORT fallback: generation didn't complete within the
-			// poll window (slow disk, huge image, busy pool). Stream the
-			// full-size original — no-store so it is never cached in place
-			// of a real thumbnail, and the next request retries generation.
-			// Preferred order: generated thumbnail first (above); this is
-			// only a backstop so the UI never sits on a broken placeholder.
-			originalFile := filepath.Join(cfg.Directories[section], sanitizedPath)
-			if _, statErr := os.Stat(originalFile); statErr == nil {
-				log.Printf("[THUMB] Generation not ready — streaming full-size fallback: %s", sanitizedPath)
-				c.Header("X-Cache", "FULLSIZE-FALLBACK")
-				c.Header("Cache-Control", "no-store")
-				if attachPreload {
-					addPreloadHeadersWithCount(c, "/api/thumbnail", sanitizedPath, section, bucket, index, total, 1, nextPaths, prevPaths, 0, 0, 1)
-				}
-				c.File(originalFile)
-				return
-			}
-
+			// Not ready within the poll window (slow disk, huge image, busy pool,
+			// dead mount): answer 202 and let the client retry. There is
+			// deliberately NO full-size fallback here — streaming an original in
+			// place of a thumbnail defeats transcoding entirely (mobile memory
+			// footprint, gallery bandwidth), and a source that can never produce
+			// a thumb lands on the PLACEHOLDER branch above, so reaching here
+			// genuinely means "still working, ask again shortly".
 			c.Header("X-Cache", "DEFERRED")
 			c.Header("Cache-Control", "no-store")
 			setFileVersionHeaders(c, filepath.Join(cfg.Directories[section], sanitizedPath))

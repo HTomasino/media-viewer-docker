@@ -89,14 +89,20 @@ export class ThumbnailService {
             }
         }, { once: true });
 
-        // Auto-retry transient load failures (backend briefly busy during a
-        // scan, a thumbnail still being generated when the gallery first
-        // paints, a dropped connection). Only fall back to the placeholder
-        // once retries are exhausted, so a momentary blip doesn't leave a
-        // permanent ✕ on a tile that would have loaded on the second try.
+        // Server thumbnails are generated on demand: a cold cache answers
+        // 202, which the browser reports as a plain load failure. That says
+        // nothing about the file — the thumbnail usually exists a moment later
+        // — so retry patiently (budget-bounded, off-screen and saturated
+        // cases wait rather than surrender) instead of burning two attempts
+        // and hiding the tile for the rest of the session. The backend
+        // answers PLACEHOLDER for sources that can never produce a thumb
+        // (undecodable/oversized), which loads as a normal image, so reaching
+        // give-up here really does mean the tile is unavailable.
         attachImageRetry(img, img.src, {
-            maxRetries: 2,
+            maxRetries: 3,
             baseDelayMs: 500,
+            maxDelayMs: 10000,
+            maxElapsedMs: 240000,
             onGiveUp: () => {
                 console.warn(`Failed to load thumbnail after retries: ${fileObj.path}`);
                 img.style.display = 'none';

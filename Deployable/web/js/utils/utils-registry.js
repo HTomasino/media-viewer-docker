@@ -3,7 +3,7 @@
  */
 
 export { escapeHtml, sanitizeTag, htmlToFragment } from './html.js';
-export { ResourceManager, resourceManager, attachImageRetry } from './urls.js';
+export { ResourceManager, resourceManager, attachImageRetry, safeExternalUrl } from './urls.js';
 export { showNotification, showError, withErrorBoundary } from './notifications.js';
 export {
     isMediaFile,

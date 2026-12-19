@@ -2,7 +2,7 @@ import { apiService } from '../../services/service-registry.js';
 import { progress as progressStore } from '../../db/db-registry.js';
 import { configState, historyRouter } from '../../core/core-registry.js';
 import { galleryState } from '../../core/state/gallery.js';
-import { parseChapterName, escapeHtml } from '../../utils/utils-registry.js';
+import { parseChapterName, escapeHtml, safeExternalUrl } from '../../utils/utils-registry.js';
 
 export class SeriesSplash {
     constructor(container) {
@@ -128,10 +128,15 @@ export class SeriesSplash {
         descEl.textContent = info.description || '';
         descEl.style.display = info.description ? 'block' : 'none';
 
-        if (info.source) {
-            sourceEl.innerHTML = `Source: <a href="${escapeHtml(info.source)}" target="_blank" rel="noopener">${escapeHtml(info.source)}</a>`;
+        // info.source is metadata (series sidecar / server data), so the
+        // scheme has to be checked: escapeHtml stops HTML breaking out but
+        // happily leaves href="javascript:..." as a clickable script. Show the
+        // raw text as the label, never as a live link when it isn't http(s).
+        const sourceHref = safeExternalUrl(info.source);
+        if (sourceHref) {
+            sourceEl.innerHTML = `Source: <a href="${escapeHtml(sourceHref)}" target="_blank" rel="noopener">${escapeHtml(info.source)}</a>`;
         } else {
-            sourceEl.innerHTML = '';
+            sourceEl.textContent = info.source ? `Source: ${info.source}` : '';
         }
 
         // Prefer the local coverPath (always reachable, served by the server's

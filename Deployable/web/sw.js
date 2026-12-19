@@ -1,4 +1,19 @@
 // Media Viewer Service Worker v39
+// v66:
+//  - Server-paginated gallery append fix: the chunker now renders from a
+//    renderedCount cursor, so the second server page actually appears instead
+//    of the first page re-painting itself. Also: reader taps no longer run
+//    twice (touch + synthetic click), markComplete() fires once per chapter
+//    instead of once per scroll event, series-splash validates the source URL
+//    scheme before linking it, and attachImageRetry deferrals back off instead
+//    of waking every baseDelayMs.
+// v65:
+//  - Thumbnails must eventually appear: attachImageRetry now retries
+//    patiently (time-budgeted, off-screen/saturated cases wait instead of
+//    surrendering), because the backend answers 202 for a thumbnail that is
+//    still generating and the browser reports that as a plain load failure.
+//    Two blind attempts used to leave a permanently blank/✕ tile for the rest
+//    of the session.
 // v62:
 //  - Fix poisoned thumbnail cache: apiCacheFirst no longer caches responses
 //    with Cache-Control: no-store. The backend marks DEFERRED (original
@@ -146,7 +161,7 @@
 //  - parseChapterName returns the stripped name in non-numeric fallback
 //    branches for consistency with its numeric branches.
 
-const CACHE_NAME = 'media-viewer-v64';
+const CACHE_NAME = 'media-viewer-v66';
 const API_CACHE_NAME = 'media-viewer-api-v2';
 const API_CACHE_MAX_ENTRIES = 50;
 
